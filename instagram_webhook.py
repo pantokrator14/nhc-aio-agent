@@ -284,12 +284,20 @@ async def _process_comment_event(
                     )
                 return
 
-            if category in {"GENERAL_INFO", "PLANS_INQUIRY", "THANKS", "PRAISE"}:
+            if category in {
+                "GENERAL_INFO",
+                "LOCATION_INQUIRY",
+                "PLANS_INQUIRY",
+                "ADVICE_INQUIRY",
+                "THANKS",
+                "PRAISE",
+            }:
                 auto_category = category
                 auto_reply = render_auto_comment_reply(
                     category,
                     username=username,
                     seed=comment_id,
+                    custom_reply=classification.advice_reply,
                 )
                 if auto_reply:
                     logger.info(

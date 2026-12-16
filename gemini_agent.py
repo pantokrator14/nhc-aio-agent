@@ -1811,7 +1811,9 @@ def generate_ig_reply_suggestions(
 IgCommentCategory = Literal[
     "EMOJI_ONLY",
     "GENERAL_INFO",
+    "LOCATION_INQUIRY",
     "PLANS_INQUIRY",
+    "ADVICE_INQUIRY",
     "THANKS",
     "PRAISE",
     "SPECIFIC_QUESTION",
@@ -1824,16 +1826,26 @@ class IgCommentClassification(BaseModel):
     category: IgCommentCategory = Field(
         description=(
             "EMOJI_ONLY si es solo emojis/reacciones/menciones sin texto sustancial; "
+            "LOCATION_INQUIRY si pregunta dónde están ubicados, en qué ciudad/país operan o si atienden presencialmente; "
             "GENERAL_INFO si pide información general, 'info', 'quiero saber más' o 'cómo empiezo'; "
-            "PLANS_INQUIRY si pregunta por planes, precios, costos, horarios, disponibilidad, ubicación, modalidades o cómo agendar consulta (sin duda clínica compleja); "
+            "PLANS_INQUIRY si pregunta por planes, precios, costos, horarios, disponibilidad o cómo agendar consulta; "
+            "ADVICE_INQUIRY si pide un consejo, tip o recomendación sobre salud, alimentación, hábitos, sueño, energía, ayuno o bienestar; "
             "THANKS si es solo agradecimiento ('gracias', 'muchas gracias'); "
             "PRAISE si son felicitaciones o elogios puros ('felicidades', 'excelente video', 'bravo'); "
-            "SPECIFIC_QUESTION si pregunta una duda clínica/personal concreta (enfermedades, síntomas, medicamentos, dosis, marca de suplemento o caso específico que requiera respuesta humana)."
+            "SPECIFIC_QUESTION si requiere intervención humana (soporte de pagos/citas existentes, reclamos, colaboraciones, interpretación de exámenes o dudas complejas con fármacos)."
         )
     )
     reason: str = Field(
         default="",
         description="Breve explicación de por qué se asignó esa categoría.",
+    )
+    advice_reply: str = Field(
+        default="",
+        description=(
+            "SOLO cuando category=ADVICE_INQUIRY: respuesta breve de 2-3 líneas en voz de Manuel (@nelhealthcoach) "
+            "con un consejito práctico y abierto (sin diagnóstico médico) seguido con prioridad de un llamado claro "
+            "a entrar al link/página de nuestra bio para solicitar una sesión individual. Usa {mention} si aplica."
+        ),
     )
 
 
@@ -1845,12 +1857,23 @@ _AUTO_REPLY_POOLS: dict[str, tuple[str, ...]] = {
         "¡Bienvenido/a {mention}! 🌟 Tu mejor versión te está esperando: revisa el link en nuestra bio para conocer nuestros recursos y planes a fondo 💚✨",
         "¡Hola {mention}! 💪 Nos encanta verte motivado/a 🙌 Dale un vistazo al link en nuestra bio para descubrir todo lo que tenemos para acompañarte 🚀",
     ),
+    "LOCATION_INQUIRY": (
+        "¡Hola {mention}! Físicamente operamos en California 🇺🇸, pero puedes agendar una sesión individual conmigo desde cualquier lugar 💪✨ Entra a la página de nuestra bio y solicita una sesión individual. ¡Te espero! 💚",
+        "¡Qué gusto saludarte {mention}! 🙌 Físicamente operamos en California, pero atendemos de forma personalizada online 🚀 Entra al link de nuestra bio y agenda tu sesión individual conmigo. ¡Te espero! 💚",
+        "¡Hola {mention}! 💚 Nuestra base física está en California, y puedes agendar una sesión individual conmigo estés donde estés ✨ Ingresa a la página de nuestra bio para solicitar tu sesión individual. ¡Nos vemos pronto! 💪",
+        "¡Saludos {mention}! 🌟 Físicamente nos encontramos en California, pero puedes dar ese paso conmigo desde casa 💪 Entra al link de nuestra bio y solicita una sesión individual. ¡Te espero! 💚",
+    ),
     "PLANS_INQUIRY": (
         "¡Hola {mention}! 🚀 Qué gran paso estás por dar hacia tu salud y vitalidad 💪✨ Ingresa al link de nuestra bio para consultar nuestros planes, horarios y opciones de consulta. ¡Te esperamos!",
         "¡Qué gusto saludarte {mention}! 🌟 Tu cambio empieza con una decisión: toca el link en nuestra bio y conoce todos nuestros planes, modalidades y horarios disponibles 💚🔥",
         "¡Hola {mention}! 💚 Estamos listos para acompañarte a transformar tu bienestar 🙌 Entra al link de nuestra bio para ver nuestros planes, consultas y horarios. ¡Es tu momento!",
         "¡Excelente iniciativa {mention}! 💪✨ Pásate por el link de nuestra bio para explorar en detalle nuestros planes, fechas y consultas personalizadas. ¡Vamos por tu mejor versión! 🚀",
         "¡Hola {mention}! 🙌 Qué alegría que quieras dar este paso por tu salud 💚 Revisa el link en nuestra bio y consulta todos nuestros planes y horarios diseñados para ti ✨",
+    ),
+    "ADVICE_INQUIRY": (
+        "¡Hola {mention}! 💡 Como primer paso, enfócate en comida real y hábitos constantes cada día; pero cada organismo es único y merece su propia estrategia 💪 Entra a la página de nuestra bio y solicita una sesión individual conmigo para guiarte paso a paso. ¡Te espero! 💚",
+        "¡Qué excelente pregunta {mention}! ✨ Empezar por reducir ultraprocesados y cuidar tu descanso ya marca diferencia, pero para un plan adaptado a tu caso lo ideal es revisarlo juntos 🚀 Visita el link de nuestra bio y agenda tu sesión individual. ¡Te espero! 💚",
+        "¡Hola {mention}! 🙌 Hay ajustes diarios simples de alimentación y ritmo circadiano que ayudan mucho, aunque cada cuerpo responde distinto 💚 Entra a la página de nuestra bio y solicita una sesión individual conmigo para trabajar tu caso a profundidad. ¡Vamos con todo! 💪",
     ),
     "THANKS": (
         "¡Es un placer poder ser de ayuda {mention}! 💚🔥 Síguenos para más contenido real y no olvides chequear el link en nuestra bio para llevar tu salud al siguiente nivel ✨",
@@ -1868,18 +1891,29 @@ _AUTO_REPLY_POOLS: dict[str, tuple[str, ...]] = {
 }
 
 _LAUGHTER_RE = re.compile(r"^(?:j[aeiou]+|h[aeiou]+|x+d+|lol)+$", re.IGNORECASE)
-_PLANS_SCHEDULE_HINT_RE = re.compile(
-    r"\b(?:precio|precios|cuesta|cuestan|costo|costos|valor|cuanto|cuantos|tarifa|tarifas|"
-    r"horario|horarios|disponibilidad|donde|ubicacion|direccion|presencial|online|virtual|"
-    r"consulta|consultas|cita|citas|plan|planes|reto|programa|programas|asesoria|asesorias|"
-    r"inscribirme|inscripcion|pagar|pago)\b",
+_LOCATION_HINT_RE = re.compile(
+    r"\b(?:donde\s+(?:estan|están|se\s+encuentran|operan|atienden|quedan|viven)|"
+    r"en\s+que\s+(?:ciudad|pais|país|estado|parte)|ubicacion|ubicación|ubicados|"
+    r"direccion|dirección|fisicamente|físicamente|presencial|de\s+donde\s+son)\b",
     re.IGNORECASE,
 )
-_CLINICAL_OR_TECHNICAL_HINT_RE = re.compile(
-    r"\b(?:diabetes|insulina|tiroides|hipotiroidismo|hipertiroidismo|higado|rinon|riñon|"
-    r"medicamento|medicamentos|pastilla|pastillas|metformina|levotiroxina|dosis|gramos|miligramos|"
-    r"suplemento|suplementos|marca|marcas|embarazo|lactancia|nino|ninos|ayuno|colesterol|"
-    r"trigliceridos|presion|sintoma|sintomas|dolor|enfermedad|diagnostico|operacion|cirugia|alergia)\b",
+_PLANS_SCHEDULE_HINT_RE = re.compile(
+    r"\b(?:precio|precios|cuesta|cuestan|costo|costos|valor|cuanto|cuantos|tarifa|tarifas|"
+    r"horario|horarios|disponibilidad|online|virtual|consulta|consultas|cita|citas|"
+    r"plan|planes|reto|programa|programas|asesoria|asesorias|inscribirme|inscripcion|"
+    r"pagar|pago|sesion|sesión)\b",
+    re.IGNORECASE,
+)
+_ADVICE_HINT_RE = re.compile(
+    r"\b(?:consejo|consejos|aconsejas|recomiendas|recomendacion|recomendación|"
+    r"que\s+(?:puedo|debo|hago|tomo|como|desayuno|ceno)|como\s+(?:hago|mejoro|bajo|subo|duermo|controlo|empiezo)|"
+    r"ayudame|ayúdame|que\s+opinas|tip|tips)\b",
+    re.IGNORECASE,
+)
+_HUMAN_ESCALATION_HINT_RE = re.compile(
+    r"\b(?:no\s+me\s+llego|no\s+me\s+llegó|ya\s+pague|ya\s+pagué|reembolso|queja|problema\s+con|"
+    r"colaboracion|colaboración|patrocinio|entrevista|examenes|exámenes|laboratorio|"
+    r"metformina|levotiroxina|insulina|medicamento|medicamentos|pastilla|pastillas|embarazo|lactancia)\b",
     re.IGNORECASE,
 )
 
@@ -1899,25 +1933,37 @@ def is_emoji_or_reaction_only(comment_text: str) -> bool:
     return False
 
 
+def _clean_mention_placeholders(text: str, username: str) -> str:
+    clean_user = username.strip().lstrip("@")
+    mention = f"@{clean_user}" if clean_user else ""
+    rendered = text.replace("{mention}", mention)
+    if mention and mention.lower() not in rendered.lower():
+        rendered = f"¡Hola {mention}! {rendered}"
+    rendered = re.sub(r"[ \t]+([!?,.:;])", r"\1", rendered)
+    rendered = re.sub(r"[ \t]{2,}", " ", rendered).strip()
+    return rendered
+
+
 def render_auto_comment_reply(
     category: IgCommentCategory,
     *,
     username: str = "",
     seed: str = "",
+    custom_reply: str = "",
 ) -> str:
-    """Pick a varied, on-brand public reply for automated IG comment categories."""
+    """Render an automated IG reply, preferring validated `custom_reply` (e.g. advice CTA) or varied pools."""
+    clean_custom = custom_reply.strip()
+    if category == "ADVICE_INQUIRY" and clean_custom:
+        low = clean_custom.lower()
+        if "bio" in low and ("sesi" in low or "consulta" in low or "agenda" in low):
+            return _clean_mention_placeholders(clean_custom, username)
+
     pool = _AUTO_REPLY_POOLS.get(category)
     if not pool:
         return ""
     seed_key = seed or username or category
     idx = hashlib.sha256(seed_key.encode("utf-8")).digest()[0] % len(pool)
-    template = pool[idx]
-    clean_user = username.strip().lstrip("@")
-    mention = f"@{clean_user}" if clean_user else ""
-    rendered = template.replace("{mention}", mention)
-    rendered = re.sub(r"[ \t]+([!?,.:;])", r"\1", rendered)
-    rendered = re.sub(r"[ \t]{2,}", " ", rendered).strip()
-    return rendered
+    return _clean_mention_placeholders(pool[idx], username)
 
 
 def _deterministic_comment_fallback(comment_text: str) -> IgCommentClassification:
@@ -1929,16 +1975,28 @@ def _deterministic_comment_fallback(comment_text: str) -> IgCommentClassificatio
     norm = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn").lower().strip()
     word_count = len(re.findall(r"\w+", norm))
 
-    if _CLINICAL_OR_TECHNICAL_HINT_RE.search(norm):
+    if _HUMAN_ESCALATION_HINT_RE.search(norm):
         return IgCommentClassification(
             category="SPECIFIC_QUESTION",
-            reason="Menciona condición de salud, síntoma, medicamento o duda técnica específica.",
+            reason="Caso administrativo, soporte o interacción farmacológica/clínica compleja.",
+        )
+
+    if _LOCATION_HINT_RE.search(norm):
+        return IgCommentClassification(
+            category="LOCATION_INQUIRY",
+            reason="Pregunta por ubicación física o presencialidad.",
         )
 
     if _PLANS_SCHEDULE_HINT_RE.search(norm):
         return IgCommentClassification(
             category="PLANS_INQUIRY",
             reason="Consulta sobre planes, precios, horarios o consultas.",
+        )
+
+    if _ADVICE_HINT_RE.search(norm):
+        return IgCommentClassification(
+            category="ADVICE_INQUIRY",
+            reason="Solicitud de consejo o recomendación abierta con CTA a sesión individual.",
         )
 
     has_question = "?" in norm or "¿" in norm
@@ -2014,17 +2072,22 @@ def classify_ig_comment_for_automation(
         f"Comentario exacto:\n{comment_text.strip()}\n\n"
         "Reglas estrictas de clasificación:\n"
         "1. EMOJI_ONLY: solo emojis, risas ('jajaja'), stickers o '@menciones' sin texto significativo.\n"
-        "2. GENERAL_INFO: solicitud general de información o ganas de empezar sin duda clínica específica "
-        "(ej. 'info', 'información', 'hola me gustaría saber más', 'quiero más información', 'me interesa', 'cómo empiezo').\n"
-        "3. PLANS_INQUIRY: preguntas sobre planes, precios, costos, horarios, disponibilidad, ubicación, si atienden online/presencial o cómo agendar consulta "
-        "(ej. '¿cuánto cuesta la consulta?', '¿qué horarios tienen?', '¿qué planes ofrecen?', '¿dónde atienden?'), SIEMPRE QUE no mencionen una condición médica o duda clínica específica.\n"
-        "4. THANKS: agradecimiento puro sin pregunta adicional (ej. 'gracias', 'muchas gracias Manuel 🙏').\n"
-        "5. PRAISE: felicitaciones o elogios cortos al contenido sin pregunta adicional "
+        "2. LOCATION_INQUIRY: preguntas sobre dónde están ubicados, en qué ciudad/país/estado operan o si atienden presencialmente "
+        "(ej. '¿dónde se encuentran?', '¿en qué país están?', '¿atienden presencial?').\n"
+        "3. GENERAL_INFO: solicitud general de información o ganas de empezar "
+        "(ej. 'info', 'información', 'hola me gustaría saber más', 'quiero más información', 'me interesa').\n"
+        "4. PLANS_INQUIRY: preguntas sobre planes, precios, costos, horarios, disponibilidad o cómo agendar consulta "
+        "(ej. '¿cuánto cuesta la consulta?', '¿qué horarios tienen?', '¿qué planes ofrecen?').\n"
+        "5. ADVICE_INQUIRY: preguntas pidiendo consejos, tips o recomendaciones de salud, alimentación, sueño, ayuno, energía o hábitos "
+        "(ej. '¿qué me aconsejas para dormir mejor?', '¿qué puedo desayunar para el hígado graso?', '¿qué recomiendas para la glucosa?'). "
+        "Para ADVICE_INQUIRY redacta `advice_reply` (2-3 líneas en voz cercana de Manuel): da un consejito breve y abierto (sin diagnosticar ni prescribir dosis) "
+        "y PRIORIZA el CTA para que entre a la página/link de nuestra bio y solicite una sesión individual.\n"
+        "6. THANKS: agradecimiento puro sin pregunta adicional (ej. 'gracias', 'muchas gracias Manuel 🙏').\n"
+        "7. PRAISE: felicitaciones o elogios cortos al contenido sin pregunta adicional "
         "(ej. 'felicidades', 'excelente video', 'qué buen contenido', 'bravo').\n"
-        "6. SPECIFIC_QUESTION: comentario que pida orientación clínica/personal o técnica puntual sobre una condición de salud, "
-        "síntoma, medicamento, dosis, marca de suplemento, reclamo o duda específica sobre un alimento/protocolo "
-        "(ej. '¿sirve para hipotiroidismo?', 'tomo metformina, ¿puedo hacer el reto?', '¿qué marca de magnesio recomiendas?'). "
-        "Ante la duda entre automático y clínico/humano, elige SPECIFIC_QUESTION."
+        "8. SPECIFIC_QUESTION: casos que SÍ requieren intervención humana directa: soporte de pagos/citas ya realizadas, reclamos, "
+        "colaboraciones/prensa, interpretación de exámenes de laboratorio o interacciones con medicamentos/embarazo. "
+        "Ante duda de soporte o fármacos, elige SPECIFIC_QUESTION."
     )
 
     try:

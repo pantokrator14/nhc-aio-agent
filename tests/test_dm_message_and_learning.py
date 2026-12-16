@@ -731,9 +731,21 @@ class TestAutomatedCommentHandling(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 gemini_agent.classify_ig_comment_for_automation(
+                    comment_text="¿Dónde se encuentran ubicados?", api_key=""
+                ).category,
+                "LOCATION_INQUIRY",
+            )
+            self.assertEqual(
+                gemini_agent.classify_ig_comment_for_automation(
                     comment_text="¿Cuánto cuesta la consulta y qué horarios tienen?", api_key=""
                 ).category,
                 "PLANS_INQUIRY",
+            )
+            self.assertEqual(
+                gemini_agent.classify_ig_comment_for_automation(
+                    comment_text="¿Qué me aconsejas para dormir mejor?", api_key=""
+                ).category,
+                "ADVICE_INQUIRY",
             )
             self.assertEqual(
                 gemini_agent.classify_ig_comment_for_automation(
@@ -749,7 +761,7 @@ class TestAutomatedCommentHandling(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 gemini_agent.classify_ig_comment_for_automation(
-                    comment_text="Gracias, ¿cuánto cuesta la consulta si tengo diabetes?", api_key=""
+                    comment_text="Ya pagué mi consulta pero no me llegó el correo", api_key=""
                 ).category,
                 "SPECIFIC_QUESTION",
             )
@@ -793,17 +805,28 @@ class TestAutomatedCommentHandling(unittest.IsolatedAsyncioTestCase):
             settings = _make_settings(tmp, sa)
 
             cases = [
-                ("cmt_info_1", "Hola me gustaría saber más información", "fulano", "GENERAL_INFO", "bio"),
-                ("cmt_plans_1", "¿Qué horarios y planes de consulta tienen?", "pedro_g", "PLANS_INQUIRY", "planes"),
-                ("cmt_thanks_1", "Muchas gracias!", "ana_m", "THANKS", "bio"),
-                ("cmt_praise_1", "Felicitaciones, excelente contenido!", "carlos", "PRAISE", "gracias"),
+                ("cmt_info_1", "Hola me gustaría saber más información", "fulano", "GENERAL_INFO", "bio", ""),
+                ("cmt_loc_1", "¿Dónde se encuentran?", "sofia_m", "LOCATION_INQUIRY", "california", ""),
+                ("cmt_plans_1", "¿Qué horarios y planes de consulta tienen?", "pedro_g", "PLANS_INQUIRY", "planes", ""),
+                (
+                    "cmt_adv_1",
+                    "¿Qué me aconsejas para dormir mejor?",
+                    "luis_v",
+                    "ADVICE_INQUIRY",
+                    "sesión individual",
+                    "¡Hola {mention}! Cuidar la luz natural en la mañana y evitar pantallas de noche ayuda mucho ☀️ Pero lo ideal es ver tu caso puntual: entra a la página de nuestra bio y solicita una sesión individual conmigo. ¡Te espero! 💚",
+                ),
+                ("cmt_thanks_1", "Muchas gracias!", "ana_m", "THANKS", "bio", ""),
+                ("cmt_praise_1", "Felicitaciones, excelente contenido!", "carlos", "PRAISE", "gracias", ""),
             ]
-            for cid, text, uname, cat, expected_substr in cases:
+            for cid, text, uname, cat, expected_substr, advice_txt in cases:
                 interaction_cb = AsyncMock()
                 with patch.object(
                     instagram_webhook,
                     "classify_ig_comment_for_automation",
-                    return_value=gemini_agent.IgCommentClassification(category=cat, reason="test"),
+                    return_value=gemini_agent.IgCommentClassification(
+                        category=cat, reason="test", advice_reply=advice_txt
+                    ),
                 ), patch.object(
                     instagram_webhook, "_send_public_reply", new=AsyncMock(return_value=True)
                 ) as mock_reply, patch.object(
