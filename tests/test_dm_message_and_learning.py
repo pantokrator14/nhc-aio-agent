@@ -731,6 +731,12 @@ class TestAutomatedCommentHandling(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 gemini_agent.classify_ig_comment_for_automation(
+                    comment_text="¿Cuánto cuesta la consulta y qué horarios tienen?", api_key=""
+                ).category,
+                "PLANS_INQUIRY",
+            )
+            self.assertEqual(
+                gemini_agent.classify_ig_comment_for_automation(
                     comment_text="Muchas gracias por el video!", api_key=""
                 ).category,
                 "THANKS",
@@ -788,6 +794,7 @@ class TestAutomatedCommentHandling(unittest.IsolatedAsyncioTestCase):
 
             cases = [
                 ("cmt_info_1", "Hola me gustaría saber más información", "fulano", "GENERAL_INFO", "bio"),
+                ("cmt_plans_1", "¿Qué horarios y planes de consulta tienen?", "pedro_g", "PLANS_INQUIRY", "planes"),
                 ("cmt_thanks_1", "Muchas gracias!", "ana_m", "THANKS", "bio"),
                 ("cmt_praise_1", "Felicitaciones, excelente contenido!", "carlos", "PRAISE", "gracias"),
             ]

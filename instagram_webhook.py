@@ -284,7 +284,7 @@ async def _process_comment_event(
                     )
                 return
 
-            if category in {"GENERAL_INFO", "THANKS", "PRAISE"}:
+            if category in {"GENERAL_INFO", "PLANS_INQUIRY", "THANKS", "PRAISE"}:
                 auto_category = category
                 auto_reply = render_auto_comment_reply(
                     category,
