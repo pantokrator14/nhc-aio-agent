@@ -63,13 +63,18 @@ GOOGLE_DOC_MIME_TYPE = "application/vnd.google-apps.document"
 FINANCE_FOLDER_NAME = "01. Finanzas"
 RAW_VIDEOS_FOLDER_NAME = "02. Videos crudos"
 PUBLICATIONS_FOLDER_NAME = "03. Publicaciones"
-STATISTICS_FOLDER_NAME = "04. Estadísticas"
+STATISTICS_FOLDER_NAME = "04. Estadísticas de Redes sociales"
 TEMPLATES_FOLDER_NAME = "05. Plantillas"
 VIDEO_TEMPLATES_FOLDER_NAME = "06. Plantillas de video"
 _PUBLICATIONS_FOLDER_NAMES = {"publicaciones", "publicaciones finales"}
-_IGNORED_MONTH_SUBFOLDERS = {
+_STATISTICS_FOLDER_NAMES = {
     "estadistica",
     "estadisticas",
+    "estadistica de redes sociales",
+    "estadisticas de redes sociales",
+}
+_IGNORED_MONTH_SUBFOLDERS = {
+    *_STATISTICS_FOLDER_NAMES,
     "finanza",
     "finanzas",
     "videos crudos",
@@ -1694,12 +1699,12 @@ def ensure_month_structure(
     month_folder_id: str,
     credentials_path: Path | str | None = None,
 ) -> dict[str, str]:
-    """Ensure `02. Videos crudos`, `03. Publicaciones`, and `04. Estadísticas` exist inside `YYYY/MM`."""
+    """Ensure `02. Videos crudos`, `03. Publicaciones`, and `04. Estadísticas de Redes sociales` exist inside `YYYY/MM`."""
     service = _get_drive_client(credentials_path)
     stats_id, _ = _find_or_create_subfolder_ci(
         service,
         month_folder_id,
-        {"estadistica", "estadisticas"},
+        _STATISTICS_FOLDER_NAMES,
         STATISTICS_FOLDER_NAME,
     )
     raw_id, _ = _find_or_create_subfolder_ci(
@@ -4312,13 +4317,13 @@ def ensure_statistics_folder(
     month_folder_id: str,
     credentials_path: Path | str | None = None,
 ) -> tuple[str, bool]:
-    """Find or create the `04. Estadísticas` subfolder inside `month_folder_id`."""
+    """Find or create the `04. Estadísticas de Redes sociales` subfolder inside `month_folder_id`."""
     try:
         service = _get_drive_client(credentials_path)
         return _find_or_create_subfolder_ci(
             service=service,
             parent_id=month_folder_id,
-            candidate_names={"estadistica", "estadisticas"},
+            candidate_names=_STATISTICS_FOLDER_NAMES,
             default_name=STATISTICS_FOLDER_NAME,
         )
     except HttpError as exc:
@@ -4332,27 +4337,12 @@ def ensure_statistics_week_folder(
     week_num: int,
     credentials_path: Path | str | None = None,
 ) -> tuple[str, str, bool]:
-    """Ensure `Estadísticas/Semana {week_num}` exists inside `month_folder_id`."""
-    try:
-        service = _get_drive_client(credentials_path)
-        stats_id, stats_created = _find_or_create_subfolder_ci(
-            service=service,
-            parent_id=month_folder_id,
-            candidate_names={"estadistica", "estadisticas"},
-            default_name=STATISTICS_FOLDER_NAME,
-        )
-        week_label = f"Semana {week_num}"
-        week_id, week_created = _find_or_create_subfolder_ci(
-            service=service,
-            parent_id=stats_id,
-            candidate_names={week_label, f"semana{week_num}"},
-            default_name=week_label,
-        )
-        return stats_id, week_id, (stats_created or week_created)
-    except HttpError as exc:
-        raise DriveServiceError(
-            f"Error resolviendo carpeta Semana {week_num} de Estadísticas en {month_folder_id}: {exc}"
-        ) from exc
+    """Legacy wrapper: returns `(stats_id, stats_id, stats_created)` without creating `Semana N` subfolders."""
+    stats_id, stats_created = ensure_statistics_folder(
+        month_folder_id,
+        credentials_path=credentials_path,
+    )
+    return stats_id, stats_id, stats_created
 
 
 def _find_doc_by_title_ci(
@@ -4685,6 +4675,26 @@ def _read_reports_in_week_folder(
     return reports
 
 
+def _extract_report_week_number(title: str) -> int | None:
+    """Extract a `semana N` / `week N` number from a report filename or title."""
+    match = re.search(r"\b(?:semana|week)\s*(\d{1,2})\b", title, flags=re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def _is_statistics_folder_name(name: str) -> bool:
+    return _strip_folder_number_prefix(name) in _STATISTICS_FOLDER_NAMES
+
+
+def _sort_direct_reports_chronologically(reports: list[dict[str, str]]) -> list[dict[str, str]]:
+    return sorted(
+        reports,
+        key=lambda rep: (
+            _extract_report_week_number(str(rep.get("title", ""))) or 0,
+            str(rep.get("title", "")).lower(),
+        ),
+    )
+
+
 def collect_previous_weekly_reports(
     root_folder_id: str,
     month_folder_id: str,
@@ -4695,9 +4705,11 @@ def collect_previous_weekly_reports(
 ) -> list[dict[str, str]]:
     """Collect prior weekly reports for structure reference, 7-day comparison, and monthly rollover.
 
-    - For week >= 2: reads earlier `Semana N` reports from the current month (`1..current_week_num-1`).
+    - Reads reports stored directly inside `04. Estadísticas de Redes sociales` (with fallback to
+      legacy `Semana N` subfolders).
+    - For week >= 2: reads earlier week reports from the current month (`1..current_week_num-1`).
     - For week == 1 (or if no prior weeks exist in current month): looks up the previous month's
-      `Estadísticas` folder and reads its final week report (e.g., Semana 4 with monthly summary).
+      statistics folder and reads its latest/final week report.
     """
     collected: list[dict[str, str]] = []
     try:
@@ -4723,12 +4735,29 @@ def collect_previous_weekly_reports(
             (
                 f
                 for f in stats_resp.get("files", [])
-                if _normalize_match_text(str(f.get("name", ""))) in {"estadistica", "estadisticas"}
+                if _is_statistics_folder_name(str(f.get("name", "")))
             ),
             None,
         )
         if stats_folder:
-            week_folders = _list_week_subfolders(service, str(stats_folder["id"]))
+            stats_id = str(stats_folder["id"])
+            direct_reports = _read_reports_in_week_folder(
+                service,
+                stats_id,
+                f"{month_str}/{year_str}",
+                credentials_path=credentials_path,
+            )
+            for rep in _sort_direct_reports_chronologically(direct_reports):
+                w_num = _extract_report_week_number(str(rep.get("title", "")))
+                if w_num is not None:
+                    if w_num < current_week_num:
+                        rep_copy = dict(rep)
+                        rep_copy["label"] = f"{month_str}/{year_str} - Semana {w_num}"
+                        collected.append(rep_copy)
+                elif current_week_num > 1:
+                    collected.append(rep)
+
+            week_folders = _list_week_subfolders(service, stats_id)
             for w_num, w_id, w_name in week_folders:
                 if w_num < current_week_num:
                     collected.extend(
@@ -4774,13 +4803,29 @@ def collect_previous_weekly_reports(
                     (
                         f
                         for f in prev_stats_resp.get("files", [])
-                        if _normalize_match_text(str(f.get("name", ""))) in {"estadistica", "estadisticas"}
+                        if _is_statistics_folder_name(str(f.get("name", "")))
                     ),
                     None,
                 )
                 if not prev_stats:
                     continue
-                prev_weeks = _list_week_subfolders(service, str(prev_stats["id"]))
+                prev_stats_id = str(prev_stats["id"])
+                prev_direct = _read_reports_in_week_folder(
+                    service,
+                    prev_stats_id,
+                    f"{month:02d}/{year} (cierre mes anterior)",
+                    credentials_path=credentials_path,
+                )
+                if prev_direct:
+                    sorted_prev = _sort_direct_reports_chronologically(prev_direct)
+                    latest_rep = dict(sorted_prev[-1])
+                    latest_w = _extract_report_week_number(str(latest_rep.get("title", "")))
+                    if latest_w is not None:
+                        latest_rep["label"] = f"{month:02d}/{year} - Semana {latest_w} (cierre mes anterior)"
+                    collected.append(latest_rep)
+                    break
+
+                prev_weeks = _list_week_subfolders(service, prev_stats_id)
                 if not prev_weeks:
                     continue
                 # Walk backwards from the final week (e.g. Semana 4 with monthly summary) until a report doc is found

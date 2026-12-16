@@ -261,7 +261,7 @@ class TestUnifiedDriveAndConfig(unittest.TestCase):
                 "04. Operaciones y Otros",
                 "05. Honorarios Profesionales",
                 "06. Compra de Equipos",
-                "04. Estadísticas",
+                "04. Estadísticas de Redes sociales",
                 "02. Videos crudos",
                 "03. Publicaciones",
                 "05. Plantillas",

@@ -475,6 +475,61 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
         self.assertEqual(reports[1]["title"], "Informe_S2.pdf")
         self.assertIn("Alcance: 655", reports[1]["text"])
 
+    def test_collect_previous_weekly_reports_reads_direct_reports_in_numbered_stats_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sa_path = _write_sa_json(Path(tmpdir))
+            mock_drive = MagicMock()
+            mock_drive.files().list().execute.side_effect = [
+                # find_stats_folder(month_12)
+                {
+                    "files": [
+                        {"id": "stats_12", "name": "04. Estadísticas de Redes sociales"},
+                    ]
+                },
+                # list_week_reports(stats_12) - direct files
+                {
+                    "files": [
+                        {
+                            "id": "doc_w1",
+                            "name": "Informe Semanal de métricas semana 1 (del 01/12 al 06/12)",
+                            "mimeType": drive_service.GOOGLE_DOC_MIME_TYPE,
+                        },
+                        {
+                            "id": "doc_w2",
+                            "name": "Informe Semanal de métricas semana 2 (del 07/12 al 13/12)",
+                            "mimeType": drive_service.GOOGLE_DOC_MIME_TYPE,
+                        },
+                        {
+                            "id": "doc_w3",
+                            "name": "Informe Semanal de métricas semana 3 (del 14/12 al 20/12)",
+                            "mimeType": drive_service.GOOGLE_DOC_MIME_TYPE,
+                        },
+                    ]
+                },
+                # _list_week_subfolders(stats_12) -> none
+                {"files": []},
+            ]
+            with patch.object(drive_service, "_get_drive_client", return_value=mock_drive), patch.object(
+                drive_service,
+                "get_guidelines_text",
+                side_effect=["Texto semana 1", "Texto semana 2", "Texto semana 3"],
+            ):
+                collected = drive_service.collect_previous_weekly_reports(
+                    root_folder_id="root_nhc",
+                    month_folder_id="month_12",
+                    year_str="2026",
+                    month_str="12",
+                    current_week_num=3,
+                    credentials_path=sa_path,
+                )
+
+            self.assertEqual([r["title"] for r in collected], [
+                "Informe Semanal de métricas semana 1 (del 01/12 al 06/12)",
+                "Informe Semanal de métricas semana 2 (del 07/12 al 13/12)",
+            ])
+            self.assertEqual(collected[0]["label"], "12/2026 - Semana 1")
+            self.assertEqual(collected[1]["label"], "12/2026 - Semana 2")
+
     def test_update_and_append_entry_apply_heading3_and_bold_keys_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             sa_path = _write_sa_json(Path(tmpdir))

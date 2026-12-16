@@ -169,7 +169,7 @@ class TestWeeklyReportAndScriptWorkflows(unittest.IsolatedAsyncioTestCase):
             )
 
             with patch("telegram_bot.ensure_current_month_folder", return_value=MonthFolderResolution("m1", False)), patch(
-                "telegram_bot.ensure_statistics_week_folder", return_value=("stats1", "week3_id", True)
+                "telegram_bot.ensure_statistics_folder", return_value=("stats1", True)
             ), patch("telegram_bot.collect_previous_weekly_reports", return_value=[]), patch(
                 "telegram_bot.get_monthly_guidelines", return_value="PAUTAS"
             ), patch(
@@ -190,7 +190,8 @@ class TestWeeklyReportAndScriptWorkflows(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(mock_tg_bot.send_message.call_count, 2)
             sent_text = mock_tg_bot.send_message.call_args_list[0].kwargs["text"]
             self.assertIn("https://docs.google.com/document/d/doc_999/edit", sent_text)
-            self.assertIn("https://drive.google.com/drive/folders/week3_id", sent_text)
+            self.assertIn("https://drive.google.com/drive/folders/stats1", sent_text)
+            self.assertIn("04. Estadísticas de Redes sociales", sent_text)
 
     async def test_weekly_report_survives_storage_quota_error_and_sends_document(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -204,7 +205,7 @@ class TestWeeklyReportAndScriptWorkflows(unittest.IsolatedAsyncioTestCase):
             )
 
             with patch("telegram_bot.ensure_current_month_folder", return_value=MonthFolderResolution("m1", False)), patch(
-                "telegram_bot.ensure_statistics_week_folder", return_value=("stats1", "18__8pcfrbQDTSldqYTAX6MSjoosRy4aT", False)
+                "telegram_bot.ensure_statistics_folder", return_value=("18__8pcfrbQDTSldqYTAX6MSjoosRy4aT", False)
             ), patch("telegram_bot.collect_previous_weekly_reports", return_value=[]), patch(
                 "telegram_bot.get_monthly_guidelines", return_value="PAUTAS"
             ), patch(
@@ -250,7 +251,7 @@ class TestWeeklyReportAndScriptWorkflows(unittest.IsolatedAsyncioTestCase):
             )
 
             with patch("telegram_bot.ensure_current_month_folder", return_value=MonthFolderResolution("m1", False)), patch(
-                "telegram_bot.ensure_statistics_week_folder", return_value=("stats1", "week3_id", False)
+                "telegram_bot.ensure_statistics_folder", return_value=("stats1", False)
             ), patch("telegram_bot.collect_previous_weekly_reports", return_value=[]), patch(
                 "telegram_bot.get_monthly_guidelines", return_value="PAUTAS"
             ), patch(
@@ -1856,7 +1857,7 @@ class TestTikTokCaptureWorkflow(unittest.IsolatedAsyncioTestCase):
             )
 
             with patch("telegram_bot.ensure_current_month_folder", return_value=MonthFolderResolution("m12", False)), patch(
-                "telegram_bot.ensure_statistics_week_folder", return_value=("stats1", "w1_folder", False)
+                "telegram_bot.ensure_statistics_folder", return_value=("stats1", False)
             ), patch("telegram_bot.collect_previous_weekly_reports", return_value=[]), patch(
                 "telegram_bot.get_monthly_guidelines", return_value="PAUTAS"
             ), patch("telegram_bot.fetch_instagram_weekly_metrics", AsyncMock(return_value={})), patch(

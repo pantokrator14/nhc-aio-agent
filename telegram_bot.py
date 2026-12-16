@@ -52,6 +52,7 @@ from drive_service import (
     append_entry_to_monthly_doc,
     append_or_create_scripts_doc,
     append_tiktok_weekly_capture,
+    STATISTICS_FOLDER_NAME,
     append_tiktok_weekly_captures_batch,
     check_google_oauth_token_health,
     clear_drive_file_published,
@@ -64,7 +65,7 @@ from drive_service import (
     diff_guideline_snapshots,
     download_drive_file_to_temp,
     ensure_current_month_folder,
-    ensure_statistics_week_folder,
+    ensure_statistics_folder,
     find_unpublished_guidelines,
     format_dm_learning_context,
     format_guideline_entry_lines,
@@ -4390,7 +4391,7 @@ class NelHealthCoachBot(BillingBotMixin):
         *,
         reference_dt: datetime | None = None,
     ) -> None:
-        """Collect IG + Meta Ads + TikTok weekly metrics, save Google Doc in Estadísticas/Semana X, and notify."""
+        """Collect IG + Meta Ads + TikTok weekly metrics, save Google Doc in 04. Estadísticas de Redes sociales, and notify."""
         now = reference_dt or self._get_reference_now()
         year_str = now.strftime("%Y")
         month_str = now.strftime("%m")
@@ -4434,10 +4435,9 @@ class NelHealthCoachBot(BillingBotMixin):
             raise RuntimeError(f"No se pudo resolver la carpeta {year_str}/{month_str} en Drive.")
         month_folder_id = resolution.folder_id
 
-        _, week_folder_id, _ = await asyncio.to_thread(
-            ensure_statistics_week_folder,
+        stats_folder_id, _ = await asyncio.to_thread(
+            ensure_statistics_folder,
             month_folder_id,
-            week_num,
             creds,
         )
 
@@ -4519,7 +4519,7 @@ class NelHealthCoachBot(BillingBotMixin):
             self.settings.state_file_path,
         )
 
-        folder_url = f"https://drive.google.com/drive/folders/{week_folder_id}"
+        folder_url = f"https://drive.google.com/drive/folders/{stats_folder_id}"
         captures_note = (
             f"\n📸 <b>Captures de TikTok incluidos:</b> {len(tiktok_captures)}"
             if tiktok_captures
@@ -4534,7 +4534,7 @@ class NelHealthCoachBot(BillingBotMixin):
         try:
             doc_id, created = await asyncio.to_thread(
                 create_or_update_google_doc,
-                week_folder_id,
+                stats_folder_id,
                 report_title,
                 report.report_document_text,
                 (
@@ -4553,7 +4553,7 @@ class NelHealthCoachBot(BillingBotMixin):
         except DriveServiceError as drive_exc:
             logger.warning(
                 "Informe semanal generado pero no pudo crearse en Google Docs (%s): %s",
-                week_folder_id,
+                stats_folder_id,
                 drive_exc,
             )
             safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", report_title).strip("_") or "informe_semanal"
@@ -4570,10 +4570,10 @@ class NelHealthCoachBot(BillingBotMixin):
             msg_parts = [
                 f"📊 <b>Informe Semanal de Métricas generado (sin guardar en Google Docs)</b>",
                 f"📄 <b>Título:</b> <code>{html.escape(report_title)}</code>",
-                f"📁 <b>Carpeta destino:</b> <code>{year_str}/{month_str}/Estadísticas/Semana {week_num}</code>{extra_note}",
+                f"📁 <b>Carpeta destino:</b> <code>{year_str}/{month_str}/{html.escape(STATISTICS_FOLDER_NAME)}</code>{extra_note}",
                 f"⚠️ <b>Motivo en Drive:</b> {html.escape(quota_note)}",
                 f"📝 <b>Resumen ejecutivo:</b>\n{html.escape(report.executive_summary)}",
-                f"📂 <a href=\"{folder_url}\">Abrir carpeta Semana {week_num}</a>",
+                f"📂 <a href=\"{folder_url}\">Abrir carpeta {html.escape(STATISTICS_FOLDER_NAME)}</a>",
                 f"ℹ️ <i>{html.escape(str(drive_exc))}</i>",
             ]
             if not doc_sent:
@@ -4591,10 +4591,10 @@ class NelHealthCoachBot(BillingBotMixin):
         await self._send_admin_message(
             f"📊 <b>Informe Semanal de Métricas {verb}</b>\n\n"
             f"📄 <b>Documento:</b> <code>{html.escape(report_title)}</code>\n"
-            f"📁 <b>Ubicación:</b> <code>{year_str}/{month_str}/Estadísticas/Semana {week_num}</code>"
+            f"📁 <b>Ubicación:</b> <code>{year_str}/{month_str}/{html.escape(STATISTICS_FOLDER_NAME)}</code>"
             f"{extra_note}\n\n"
             f"🔗 <a href=\"{doc_url}\">Abrir informe en Google Docs</a>\n"
-            f"📂 <a href=\"{folder_url}\">Abrir carpeta Semana {week_num}</a>"
+            f"📂 <a href=\"{folder_url}\">Abrir carpeta {html.escape(STATISTICS_FOLDER_NAME)}</a>"
         )
 
     async def cmd_start(

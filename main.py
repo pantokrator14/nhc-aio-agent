@@ -216,7 +216,8 @@ async def run_monthly_drive_review(
             await bot_controller.notify_info(
                 f"👋 <b>¡Hola! Ha iniciado otro mes (<code>{year_str}/{month_str}</code>)</b> "
                 "y ya he creado la carpeta correspondiente junto con sus subcarpetas "
-                "(<code>Estadísticas</code>, <code>Videos crudos</code> y <code>Publicaciones</code>) "
+                "(<code>01. Finanzas</code>, <code>02. Videos crudos</code>, <code>03. Publicaciones</code>, "
+                "<code>04. Estadísticas de Redes sociales</code>, <code>05. Plantillas</code> y <code>06. Plantillas de video</code>) "
                 "y el documento <b>Pautas</b> en la raíz del mes."
                 f"{rollover_summary}\n\n"
                 "📤 Sube los archivos finales a <b>Publicaciones</b> (o envía videos ≤20 MB por aquí) para analizarlos y armar sus pautas.\n\n"
