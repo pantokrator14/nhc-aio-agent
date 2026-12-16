@@ -146,10 +146,36 @@ Reglas obligatorias:
 4. Organiza `report_document_text` exactamente con estas secciones:
    - Encabezado: `INFORME MENSUAL DE GASTOS - NELHEALTHCOACH LLC (MM/YYYY)`
    - `RESUMEN EJECUTIVO` (Periodo:, Total General:, Total Facturas:, Comparación Mes Anterior: breve si hay datos previos)
-   - Cada una de las 4 categorías (`01. Infraestructura e IA`, `02. Diseño y Edición`, `03. Pautas y Marketing`, `04. Operaciones y Otros`) con `Subtotal Categoría:` y el detalle de cada factura (`1) Proveedor:`, `Fecha:`, `Concepto:` en 1 línea corta, `Factura #:`, `Método de pago:`, `Tipo:`, `Monto:`, y `Observaciones:` en máximo 1 frase corta solo si aporta un dato útil; omite nombres de archivo largos o etiquetas redundantes como `Confianza: ALTA`).
+   - Cada una de las 6 categorías (`01. Infraestructura e IA`, `02. Diseño y Edición`, `03. Pautas y Marketing`, `04. Operaciones y Otros`, `05. Honorarios Profesionales`, `06. Compra de Equipos`) con `Subtotal Categoría:` y el detalle de cada factura (`1) Proveedor:`, `Fecha:`, `Concepto:` en 1 línea corta, `Factura #:`, `Método de pago:`, `Tipo:`, `Monto:`, y `Observaciones:` en máximo 1 frase corta solo si aporta un dato útil; omite nombres de archivo largos o etiquetas redundantes como `Confianza: ALTA`).
    - `ANÁLISIS Y ALERTAS`: 3 a 4 viñetas cortas (1-2 líneas cada una), directas y fáciles de entender.
    - `RECOMENDACIONES`: 2 a 3 acciones concretas y breves (1-2 líneas cada una).
 """
+
+
+RETROACTIVE_BOOTSTRAP_PERIOD = "2026/11"
+
+
+def is_retroactive_bootstrap_period(period_key: str) -> bool:
+    """Return True only for `2026/11`, which consolidates prior setup expenses (Gemini, equipment, etc.)."""
+    return period_key.strip() == RETROACTIVE_BOOTSTRAP_PERIOD
+
+
+def _period_scope_instruction(period_key: str) -> str:
+    if is_retroactive_bootstrap_period(period_key):
+        return (
+            "REGLA ESPECIAL ÚNICA PARA 2026/11: Este periodo inicial consolida pagos de meses anteriores "
+            "(como suscripciones históricas de Gemini / Google AI Pro desde mayo 2026, compras previas de "
+            "equipos de grabación/iluminación/audio y gastos previos de arranque). Incluye y suma TODOS los "
+            "cargos válidos del documento aunque tengan fecha anterior a noviembre 2026 (por ejemplo, si un "
+            "estado de cuenta muestra 7 cargos de $19.99 entre mayo y noviembre 2026, usa total_amount=139.93) "
+            "y detalla el rango cubierto en `concept` y `notes`."
+        )
+    return (
+        f"REGLA ESTRICTA DE PERIODO MENSUAL ({period_key}): Registra ÚNICAMENTE gastos o cobros pertenecientes "
+        f"al mes {period_key}. NO incluyas cargos de meses anteriores ni futuros; si un estado de cuenta "
+        f"lista varios meses, extrae solo el monto correspondiente a {period_key} (o marca "
+        "`is_valid_invoice = false` si toda la factura corresponde a otro mes)."
+    )
 
 
 def analyze_invoice_file(
@@ -177,6 +203,7 @@ def analyze_invoice_file(
         f"Categoría de Drive donde se subió: {category_name}\n"
         f"Nombre del archivo en Drive: {file_name}\n"
         f"Moneda base de referencia: {default_currency}\n"
+        f"Regla de alcance temporal: {_period_scope_instruction(period_key)}\n"
         f"{text_section}\n"
         "Analiza la factura/comprobante adjunto (y/o el texto extraído) y devuelve los campos financieros exactos."
     )
@@ -428,8 +455,15 @@ def generate_monthly_expense_report(
         if previous_report_text and previous_report_text.strip()
         else "\n=== INFORME DEL MES ANTERIOR ===\nNo hay informe del mes anterior disponible.\n"
     )
+    period_scope_note = (
+        "NOTA DE PERIODO BASE (11/2026): Este mes consolida excepcionalmente pagos previos de arranque "
+        "(historial de Gemini, equipos de grabación, etc.) además de los gastos propios de noviembre 2026.\n"
+        if is_retroactive_bootstrap_period(summary.period_key)
+        else f"NOTA DE PERIODO ESTRICTO ({month_part}/{year_part}): Este informe contempla únicamente gastos propios del mes.\n"
+    )
     prompt = (
         f"Datos exactos calculados para {month_part}/{year_part}:\n"
+        f"{period_scope_note}"
         f"{json.dumps(structured_payload, ensure_ascii=False, indent=2)}\n"
         f"{prev_section}\n"
         "Genera el informe mensual de gastos en texto plano limpio para Google Docs (`report_document_text`), "

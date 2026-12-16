@@ -168,11 +168,104 @@ class TestUnifiedDriveAndConfig(unittest.TestCase):
             [
                 "2027",
                 "01",
-                "Finanzas",
+                "01. Finanzas",
                 "01. Infraestructura e IA",
                 "02. Diseño y Edición",
                 "03. Pautas y Marketing",
                 "04. Operaciones y Otros",
+                "05. Honorarios Profesionales",
+                "06. Compra de Equipos",
+            ],
+        )
+
+    def test_numbered_monthly_subfolders_and_month_11_retroactive_rule(self) -> None:
+        self.assertEqual(billing_service.match_category_key("05. Honorarios Profesionales"), "honorarios_profesionales")
+        self.assertEqual(billing_service.match_category_key("Compra de Equipos"), "compra_equipos")
+        self.assertTrue(billing_gemini.is_retroactive_bootstrap_period("2026/11"))
+        self.assertFalse(billing_gemini.is_retroactive_bootstrap_period("2026/12"))
+        self.assertFalse(billing_gemini.is_retroactive_bootstrap_period("2027/01"))
+
+        fake_client = MagicMock()
+        fake_client.models.generate_content.return_value = SimpleNamespace(
+            parsed=billing_gemini.ExtractedInvoice(
+                is_valid_invoice=True,
+                vendor="Google One",
+                total_amount=139.93,
+                currency="USD",
+                usd_equivalent=139.93,
+            ),
+            text="",
+        )
+        with patch.object(billing_gemini, "_resolve_client_and_model", return_value=(fake_client, "gemini-4-hydrogen")):
+            billing_gemini.analyze_invoice_file(
+                file_meta={"id": "g1", "name": "Actividad Google AI PRO.pdf"},
+                category_name="01. Infraestructura e IA",
+                period_key="2026/11",
+                extracted_text="7 cargos de $19.99 de mayo a noviembre 2026",
+            )
+            prompt_nov = fake_client.models.generate_content.call_args.kwargs["contents"]
+            self.assertIn("REGLA ESPECIAL ÚNICA PARA 2026/11", prompt_nov)
+
+            billing_gemini.analyze_invoice_file(
+                file_meta={"id": "g2", "name": "otra_factura.pdf"},
+                category_name="06. Compra de Equipos",
+                period_key="2026/12",
+                extracted_text="Factura diciembre 2026",
+            )
+            prompt_dec = fake_client.models.generate_content.call_args.kwargs["contents"]
+            self.assertIn("REGLA ESTRICTA DE PERIODO MENSUAL (2026/12)", prompt_dec)
+
+    def test_ensure_current_month_folder_creates_numbered_folders_from_month_11_onwards(self) -> None:
+        created: list[str] = []
+
+        def _fake_create(_svc, _parent_id: str, name: str) -> str:
+            created.append(name)
+            return f"id_{len(created)}"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sa = Path(tmpdir) / "sa.json"
+            sa.write_text("{}", encoding="utf-8")
+            mock_service = MagicMock()
+            mock_service.files.return_value.get.return_value.execute.return_value = {
+                "id": "root_nhc",
+                "name": "NELHEALTHCOACH",
+                "trashed": False,
+            }
+            mock_service.files.return_value.list.return_value.execute.return_value = {"files": []}
+            with patch.object(drive_service, "_get_drive_client", return_value=mock_service), patch.object(
+                billing_service, "_get_drive_client", return_value=mock_service
+            ), patch.object(
+                drive_service, "_find_subfolder_id", return_value=None
+            ), patch.object(
+                drive_service, "_create_subfolder", side_effect=_fake_create
+            ), patch.object(
+                billing_service, "_create_subfolder", side_effect=_fake_create
+            ):
+                res = drive_service.ensure_current_month_folder(
+                    root_folder_id="root_nhc",
+                    year_str="2026",
+                    month_str="12",
+                    credentials_path=sa,
+                    create_if_missing=True,
+                )
+        self.assertTrue(res.created)
+        self.assertEqual(
+            created,
+            [
+                "2026",
+                "12",
+                "01. Finanzas",
+                "01. Infraestructura e IA",
+                "02. Diseño y Edición",
+                "03. Pautas y Marketing",
+                "04. Operaciones y Otros",
+                "05. Honorarios Profesionales",
+                "06. Compra de Equipos",
+                "04. Estadísticas",
+                "02. Videos crudos",
+                "03. Publicaciones",
+                "05. Plantillas",
+                "06. Plantillas de video",
             ],
         )
 

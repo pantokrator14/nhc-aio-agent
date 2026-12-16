@@ -60,10 +60,12 @@ SUPPORTED_MIME_TYPES = {
 SUPPORTED_EXTENSIONS = {".mp4", ".jpg", ".jpeg", ".png"}
 GOOGLE_FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 GOOGLE_DOC_MIME_TYPE = "application/vnd.google-apps.document"
-PUBLICATIONS_FOLDER_NAME = "Publicaciones"
-RAW_VIDEOS_FOLDER_NAME = "Videos crudos"
-STATISTICS_FOLDER_NAME = "Estadísticas"
-FINANCE_FOLDER_NAME = "Finanzas"
+FINANCE_FOLDER_NAME = "01. Finanzas"
+RAW_VIDEOS_FOLDER_NAME = "02. Videos crudos"
+PUBLICATIONS_FOLDER_NAME = "03. Publicaciones"
+STATISTICS_FOLDER_NAME = "04. Estadísticas"
+TEMPLATES_FOLDER_NAME = "05. Plantillas"
+VIDEO_TEMPLATES_FOLDER_NAME = "06. Plantillas de video"
 _PUBLICATIONS_FOLDER_NAMES = {"publicaciones", "publicaciones finales"}
 _IGNORED_MONTH_SUBFOLDERS = {
     "estadistica",
@@ -74,6 +76,10 @@ _IGNORED_MONTH_SUBFOLDERS = {
     "video crudo",
     "publicaciones",
     "publicaciones finales",
+    "plantilla",
+    "plantillas",
+    "plantilla de video",
+    "plantillas de video",
 }
 FINAL_SKIP_STATUSES = {
     "APPROVED",
@@ -583,6 +589,11 @@ def _normalize_match_text(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", text)
     ascii_text = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     return re.sub(r"\s+", " ", ascii_text.lower()).strip()
+
+
+def _strip_folder_number_prefix(name: str) -> str:
+    """Normalize folder name and strip optional leading `01.` numbering prefix."""
+    return re.sub(r"^\d+\s*[\.\-\):]*\s*", "", _normalize_match_text(name)).strip()
 
 
 def mark_guideline_header_published(
@@ -1430,6 +1441,26 @@ def ensure_current_month_folder(
 
         if create_if_missing:
             try:
+                is_numbered_era = (int(normalized_year), int(normalized_month)) >= (2026, 11)
+            except ValueError:
+                is_numbered_era = True
+            if is_numbered_era:
+                try:
+                    from billing_service import ensure_finance_subfolders
+
+                    ensure_finance_subfolders(
+                        month_folder_id,
+                        credentials_path=creds_path,
+                        create_if_missing=True,
+                    )
+                except Exception as fin_exc:
+                    logger.debug(
+                        "No se pudo completar subcarpetas de Finanzas en %s/%s: %s",
+                        normalized_year,
+                        normalized_month,
+                        fin_exc,
+                    )
+            try:
                 ensure_month_structure(month_folder_id, credentials_path=creds_path)
             except Exception as struct_exc:
                 logger.debug(
@@ -1438,21 +1469,16 @@ def ensure_current_month_folder(
                     normalized_month,
                     struct_exc,
                 )
-            try:
-                from billing_service import ensure_finance_subfolders
-
-                ensure_finance_subfolders(
-                    month_folder_id,
-                    credentials_path=creds_path,
-                    create_if_missing=True,
-                )
-            except Exception as fin_exc:
-                logger.debug(
-                    "No se pudo completar subcarpetas de Finanzas en %s/%s: %s",
-                    normalized_year,
-                    normalized_month,
-                    fin_exc,
-                )
+            if is_numbered_era:
+                try:
+                    ensure_template_subfolders(month_folder_id, credentials_path=creds_path)
+                except Exception as tpl_exc:
+                    logger.debug(
+                        "No se pudo completar subcarpetas de Plantillas en %s/%s: %s",
+                        normalized_year,
+                        normalized_month,
+                        tpl_exc,
+                    )
 
         logger.debug(
             "Carpeta mensual resuelta: %s/%s -> %s (created=%s)",
@@ -1637,14 +1663,38 @@ def is_carousel_folder_name(name: str) -> bool:
 
 
 def _is_publications_folder_name(name: str) -> bool:
-    return _normalize_match_text(name) in _PUBLICATIONS_FOLDER_NAMES
+    return _strip_folder_number_prefix(name) in _PUBLICATIONS_FOLDER_NAMES
+
+
+def ensure_template_subfolders(
+    month_folder_id: str,
+    credentials_path: Path | str | None = None,
+) -> dict[str, str]:
+    """Ensure `05. Plantillas` and `06. Plantillas de video` exist inside `YYYY/MM`."""
+    service = _get_drive_client(credentials_path)
+    templates_id, _ = _find_or_create_subfolder_ci(
+        service,
+        month_folder_id,
+        {"plantilla", "plantillas"},
+        TEMPLATES_FOLDER_NAME,
+    )
+    video_templates_id, _ = _find_or_create_subfolder_ci(
+        service,
+        month_folder_id,
+        {"plantilla de video", "plantillas de video"},
+        VIDEO_TEMPLATES_FOLDER_NAME,
+    )
+    return {
+        "plantillas": templates_id,
+        "plantillas_video": video_templates_id,
+    }
 
 
 def ensure_month_structure(
     month_folder_id: str,
     credentials_path: Path | str | None = None,
 ) -> dict[str, str]:
-    """Ensure `Estadísticas`, `Videos crudos`, and `Publicaciones` exist inside `YYYY/MM`."""
+    """Ensure `02. Videos crudos`, `03. Publicaciones`, and `04. Estadísticas` exist inside `YYYY/MM`."""
     service = _get_drive_client(credentials_path)
     stats_id, _ = _find_or_create_subfolder_ci(
         service,
@@ -1721,7 +1771,7 @@ def list_month_media_files(
 
             if item.get("mimeType") == GOOGLE_FOLDER_MIME_TYPE:
                 folder_name = str(item.get("name", ""))
-                folder_name_norm = _normalize_match_text(folder_name)
+                folder_name_norm = _strip_folder_number_prefix(folder_name)
                 if folder_name_norm in _IGNORED_MONTH_SUBFOLDERS:
                     continue
                 if not is_carousel_folder_name(folder_name):
@@ -4248,9 +4298,10 @@ def _find_or_create_subfolder_ci(
         ),
         f"list_subfolders_ci({parent_id})",
     )
-    norm_candidates = {_normalize_match_text(c) for c in candidate_names}
+    norm_candidates = {_strip_folder_number_prefix(c) for c in candidate_names}
     for folder in response.get("files", []):
-        if _normalize_match_text(str(folder.get("name", ""))) in norm_candidates:
+        raw_name = str(folder.get("name", ""))
+        if _normalize_match_text(raw_name) in norm_candidates or _strip_folder_number_prefix(raw_name) in norm_candidates:
             return str(folder["id"]), False
 
     new_id = _create_subfolder(service, parent_id, default_name)
@@ -4261,14 +4312,14 @@ def ensure_statistics_folder(
     month_folder_id: str,
     credentials_path: Path | str | None = None,
 ) -> tuple[str, bool]:
-    """Find or create the `Estadística(s)` subfolder inside `month_folder_id`."""
+    """Find or create the `04. Estadísticas` subfolder inside `month_folder_id`."""
     try:
         service = _get_drive_client(credentials_path)
         return _find_or_create_subfolder_ci(
             service=service,
             parent_id=month_folder_id,
             candidate_names={"estadistica", "estadisticas"},
-            default_name="Estadísticas",
+            default_name=STATISTICS_FOLDER_NAME,
         )
     except HttpError as exc:
         raise DriveServiceError(
@@ -4288,7 +4339,7 @@ def ensure_statistics_week_folder(
             service=service,
             parent_id=month_folder_id,
             candidate_names={"estadistica", "estadisticas"},
-            default_name="Estadísticas",
+            default_name=STATISTICS_FOLDER_NAME,
         )
         week_label = f"Semana {week_num}"
         week_id, week_created = _find_or_create_subfolder_ci(

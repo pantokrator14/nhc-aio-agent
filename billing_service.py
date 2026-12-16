@@ -42,8 +42,10 @@ from drive_service import (
     _read_state_unlocked,
     _resolve_credentials_path,
     _save_state_unlocked,
+    _strip_folder_number_prefix,
     _utf16_len,
     ensure_month_structure,
+    ensure_template_subfolders,
     load_state,
 )
 
@@ -63,6 +65,8 @@ BILLING_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("diseno_edicion", "02. Diseño y Edición"),
     ("pautas_marketing", "03. Pautas y Marketing"),
     ("operaciones_otros", "04. Operaciones y Otros"),
+    ("honorarios_profesionales", "05. Honorarios Profesionales"),
+    ("compra_equipos", "06. Compra de Equipos"),
 )
 CATEGORY_NAME_BY_KEY: dict[str, str] = dict(BILLING_CATEGORIES)
 
@@ -113,6 +117,10 @@ def match_category_key(folder_name: str) -> str | None:
         return "pautas_marketing"
     if "operaciones" in norm_no_num or "otros" in norm_no_num:
         return "operaciones_otros"
+    if "honorario" in norm_no_num or "profesional" in norm_no_num:
+        return "honorarios_profesionales"
+    if "compra" in norm_no_num or "equipo" in norm_no_num or "equipamiento" in norm_no_num:
+        return "compra_equipos"
     return None
 
 
@@ -341,7 +349,7 @@ def ensure_finance_subfolders(
 
     finance_folder_id: str | None = None
     for sub in existing_in_month:
-        if _normalize_match_text(str(sub.get("name", ""))) in {"finanzas", "finanza"}:
+        if _strip_folder_number_prefix(str(sub.get("name", ""))) in {"finanzas", "finanza"}:
             finance_folder_id = str(sub["id"])
             break
 
@@ -431,6 +439,16 @@ def ensure_month_billing_structure(
                     normalized_year,
                     normalized_month,
                     struct_exc,
+                )
+            try:
+                if (int(normalized_year), int(normalized_month)) >= (2026, 11):
+                    ensure_template_subfolders(month_folder_id, credentials_path=creds_path)
+            except Exception as tpl_exc:
+                logger.debug(
+                    "No se pudo completar subcarpetas de Plantillas en %s/%s: %s",
+                    normalized_year,
+                    normalized_month,
+                    tpl_exc,
                 )
 
         finance_folder_id, created_finance, created_categories, category_folders = (
@@ -667,7 +685,7 @@ _MAJOR_SECTION_PATTERN = re.compile(
     r"^(?:RESUMEN\s+EJECUTIVO|AN[ÁA]LISIS(?:\s+Y\s+ALERTAS)?|RECOMENDACIONES|ALERTAS)\b",
     re.IGNORECASE,
 )
-_CATEGORY_HEADING_PATTERN = re.compile(r"^0[1-4]\.\s+.+")
+_CATEGORY_HEADING_PATTERN = re.compile(r"^0[1-6]\.\s+.+")
 _NUMBERED_PREFIX_PATTERN = re.compile(r"^\d+[\)\.]\s*")
 
 
