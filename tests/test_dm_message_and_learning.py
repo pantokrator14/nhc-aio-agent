@@ -708,5 +708,143 @@ class TestTelegramDmDisplayEditAndLearningLoop(unittest.IsolatedAsyncioTestCase)
         self.assertIn("NO calquen ni repitan el caption", note_open)
 
 
+class TestAutomatedCommentHandling(unittest.IsolatedAsyncioTestCase):
+    def test_emoji_detection_and_deterministic_fallback(self) -> None:
+        self.assertTrue(gemini_agent.is_emoji_or_reaction_only("👏👏👍"))
+        self.assertTrue(gemini_agent.is_emoji_or_reaction_only("  @amigo ❤️🔥  "))
+        self.assertTrue(gemini_agent.is_emoji_or_reaction_only("jajaja 😂"))
+        self.assertFalse(gemini_agent.is_emoji_or_reaction_only("Hola me gustaría saber más"))
+        self.assertFalse(gemini_agent.is_emoji_or_reaction_only("Gracias"))
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": ""}, clear=False):
+            self.assertEqual(
+                gemini_agent.classify_ig_comment_for_automation(
+                    comment_text="👏👏", api_key=""
+                ).category,
+                "EMOJI_ONLY",
+            )
+            self.assertEqual(
+                gemini_agent.classify_ig_comment_for_automation(
+                    comment_text="Hola me gustaría tener más información", api_key=""
+                ).category,
+                "GENERAL_INFO",
+            )
+            self.assertEqual(
+                gemini_agent.classify_ig_comment_for_automation(
+                    comment_text="Muchas gracias por el video!", api_key=""
+                ).category,
+                "THANKS",
+            )
+            self.assertEqual(
+                gemini_agent.classify_ig_comment_for_automation(
+                    comment_text="Felicitaciones Manuel, excelente!", api_key=""
+                ).category,
+                "PRAISE",
+            )
+            self.assertEqual(
+                gemini_agent.classify_ig_comment_for_automation(
+                    comment_text="Gracias, ¿cuánto cuesta la consulta si tengo diabetes?", api_key=""
+                ).category,
+                "SPECIFIC_QUESTION",
+            )
+
+    async def test_emoji_only_comment_likes_without_reply_or_telegram_notification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sa = tmp / "sa.json"
+            sa.write_text("{}", encoding="utf-8")
+            settings = _make_settings(tmp, sa)
+
+            interaction_cb = AsyncMock()
+            with patch.object(
+                instagram_webhook, "_like_comment", new=AsyncMock(return_value=True)
+            ) as mock_like, patch.object(
+                instagram_webhook, "_send_public_reply", new=AsyncMock(return_value=True)
+            ) as mock_reply, patch.object(
+                instagram_webhook, "_send_private_dm", new=AsyncMock(return_value=True)
+            ) as mock_dm:
+                await instagram_webhook._process_comment_event(
+                    settings=settings,
+                    comment_id="cmt_emoji_1",
+                    media_id="media_any",
+                    comment_text="👏👏👍",
+                    username="laura_fit",
+                    from_id="u1",
+                    interaction_callback=interaction_cb,
+                )
+
+            mock_like.assert_awaited_once()
+            mock_reply.assert_not_awaited()
+            mock_dm.assert_not_awaited()
+            interaction_cb.assert_not_awaited()
+            self.assertTrue(drive_service.is_comment_processed("cmt_emoji_1", settings.state_file_path))
+
+    async def test_auto_reply_categories_and_specific_question_escalation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sa = tmp / "sa.json"
+            sa.write_text("{}", encoding="utf-8")
+            settings = _make_settings(tmp, sa)
+
+            cases = [
+                ("cmt_info_1", "Hola me gustaría saber más información", "fulano", "GENERAL_INFO", "bio"),
+                ("cmt_thanks_1", "Muchas gracias!", "ana_m", "THANKS", "bio"),
+                ("cmt_praise_1", "Felicitaciones, excelente contenido!", "carlos", "PRAISE", "gracias"),
+            ]
+            for cid, text, uname, cat, expected_substr in cases:
+                interaction_cb = AsyncMock()
+                with patch.object(
+                    instagram_webhook,
+                    "classify_ig_comment_for_automation",
+                    return_value=gemini_agent.IgCommentClassification(category=cat, reason="test"),
+                ), patch.object(
+                    instagram_webhook, "_send_public_reply", new=AsyncMock(return_value=True)
+                ) as mock_reply, patch.object(
+                    instagram_webhook, "_send_private_dm", new=AsyncMock(return_value=True)
+                ) as mock_dm:
+                    await instagram_webhook._process_comment_event(
+                        settings=settings,
+                        comment_id=cid,
+                        media_id="media_any",
+                        comment_text=text,
+                        username=uname,
+                        from_id="u2",
+                        interaction_callback=interaction_cb,
+                    )
+                mock_reply.assert_awaited_once()
+                sent_reply = mock_reply.await_args.kwargs["reply_text"]
+                self.assertIn(f"@{uname}", sent_reply)
+                self.assertIn(expected_substr, sent_reply.lower())
+                if cat == "PRAISE":
+                    self.assertNotIn("bio", sent_reply.lower())
+                mock_dm.assert_not_awaited()
+                interaction_cb.assert_not_awaited()
+                self.assertTrue(drive_service.is_comment_processed(cid, settings.state_file_path))
+
+            # Concrete question MUST still notify Telegram admins without auto-reply
+            interaction_cb_q = AsyncMock()
+            with patch.object(
+                instagram_webhook,
+                "classify_ig_comment_for_automation",
+                return_value=gemini_agent.IgCommentClassification(
+                    category="SPECIFIC_QUESTION", reason="Pregunta concreta de salud"
+                ),
+            ), patch.object(
+                instagram_webhook, "_send_public_reply", new=AsyncMock(return_value=True)
+            ) as mock_reply_q:
+                await instagram_webhook._process_comment_event(
+                    settings=settings,
+                    comment_id="cmt_concrete_1",
+                    media_id="media_any",
+                    comment_text="¿Cuánto cuesta la consulta y sirve para hipotiroidismo?",
+                    username="elena",
+                    from_id="u3",
+                    interaction_callback=interaction_cb_q,
+                )
+            mock_reply_q.assert_not_awaited()
+            interaction_cb_q.assert_awaited_once()
+            self.assertFalse(drive_service.is_comment_processed("cmt_concrete_1", settings.state_file_path))
+
+
 if __name__ == "__main__":
     unittest.main()

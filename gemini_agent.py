@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -1805,6 +1806,224 @@ def generate_ig_reply_suggestions(
         intent_summary=res.intent_summary.strip() or "Consulta de seguidor",
         options=clean_opts,
     )
+
+
+IgCommentCategory = Literal[
+    "EMOJI_ONLY",
+    "GENERAL_INFO",
+    "THANKS",
+    "PRAISE",
+    "SPECIFIC_QUESTION",
+]
+
+
+class IgCommentClassification(BaseModel):
+    """Classification of an incoming non-keyword Instagram comment for automated handling."""
+
+    category: IgCommentCategory = Field(
+        description=(
+            "EMOJI_ONLY si es solo emojis/reacciones/menciones sin texto sustancial; "
+            "GENERAL_INFO si pide información general, 'info', 'quiero saber más' o 'cómo empiezo' sin preguntar algo concreto; "
+            "THANKS si es solo agradecimiento ('gracias', 'muchas gracias'); "
+            "PRAISE si son felicitaciones o elogios puros ('felicidades', 'excelente video', 'bravo'); "
+            "SPECIFIC_QUESTION si hace una pregunta concreta (síntomas, condición médica, precios, horarios, dosis, ubicación o duda específica que requiere respuesta humana)."
+        )
+    )
+    reason: str = Field(
+        default="",
+        description="Breve explicación de por qué se asignó esa categoría.",
+    )
+
+
+_AUTO_REPLY_POOLS: dict[str, tuple[str, ...]] = {
+    "GENERAL_INFO": (
+        "¡Hola {mention}! Qué bueno que quieras empezar 💚 Chequea el link en nuestra bio para conocer más a profundidad.",
+        "¡Qué alegría saludarte {mention}! 🙌 Revisa el link en nuestra bio para conocer todos los detalles y cómo empezar.",
+        "¡Hola {mention}! Excelente decisión 💚 En el link de nuestra bio tienes toda la información para dar el primer paso.",
+        "¡Bienvenido/a {mention}! ✨ Dale un vistazo al link en nuestra bio para conocer más a fondo cómo podemos acompañarte.",
+        "¡Hola {mention}! Con mucho gusto 🙌 Pásate por el link en nuestra bio para ver toda la información.",
+    ),
+    "THANKS": (
+        "¡Es un placer poder ser de ayuda {mention}! 💚 Síguenos y no olvides chequear el link en nuestra bio para más información.",
+        "¡Con todo gusto {mention}! 🙌 Gracias por acompañarnos; síguenos y revisa el link en nuestra bio para más información.",
+        "¡Para servirte {mention}! 💚 Síguenos y no te pierdas el link en nuestra bio para conocer más recursos.",
+        "¡Un placer aportar valor {mention}! ✨ No olvides seguirnos y chequear el link en nuestra bio para más información.",
+    ),
+    "PRAISE": (
+        "¡Muchas gracias {mention}! 🙌💚",
+        "¡Mil gracias por tu apoyo {mention}! Un abrazo 💚",
+        "¡Qué alegría leer eso {mention}, muchas gracias! 💪✨",
+        "¡Gracias de corazón {mention}! Seguimos sumando salud 💚",
+        "¡Muy agradecido contigo {mention}! 🙌💚",
+    ),
+}
+
+_LAUGHTER_RE = re.compile(r"^(?:j[aeiou]+|h[aeiou]+|x+d+|lol)+$", re.IGNORECASE)
+_SPECIFIC_INQUIRY_HINT_RE = re.compile(
+    r"\b(?:precio|precios|cuesta|cuestan|costo|costos|valor|cuanto|cuantos|"
+    r"diabetes|insulina|tiroides|hipotiroidismo|hipertiroidismo|higado|rinon|riñon|"
+    r"medicamento|medicamentos|pastilla|pastillas|metformina|levotiroxina|dosis|"
+    r"horario|horarios|hora|donde|ubicacion|direccion|presencial|online|"
+    r"consulta|consultas|plan|planes|reto|suplemento|suplementos|marca|marcas|"
+    r"embarazo|lactancia|nino|ninos|ayuno|colesterol|trigliceridos|presion)\b",
+    re.IGNORECASE,
+)
+
+
+def is_emoji_or_reaction_only(comment_text: str) -> bool:
+    """Return True when an IG comment contains only emojis, symbols, `@mentions`, or pure laughter."""
+    without_mentions = re.sub(r"@[A-Za-z0-9_.]+", " ", comment_text or "").strip()
+    if not without_mentions:
+        return True
+    alnum_chars = [ch for ch in without_mentions if unicodedata.category(ch)[0] in {"L", "N"}]
+    if not alnum_chars:
+        return True
+    words = re.findall(r"[A-Za-záéíóúüñÁÉÍÓÚÜÑ]+", without_mentions)
+    digits = [ch for ch in without_mentions if unicodedata.category(ch)[0] == "N"]
+    if not digits and words and all(_LAUGHTER_RE.match(w) for w in words):
+        return True
+    return False
+
+
+def render_auto_comment_reply(
+    category: IgCommentCategory,
+    *,
+    username: str = "",
+    seed: str = "",
+) -> str:
+    """Pick a varied, on-brand public reply for automated IG comment categories."""
+    pool = _AUTO_REPLY_POOLS.get(category)
+    if not pool:
+        return ""
+    seed_key = seed or username or category
+    idx = hashlib.sha256(seed_key.encode("utf-8")).digest()[0] % len(pool)
+    template = pool[idx]
+    clean_user = username.strip().lstrip("@")
+    mention = f"@{clean_user}" if clean_user else ""
+    rendered = template.replace("{mention}", mention)
+    rendered = re.sub(r"[ \t]+([!?,.:;])", r"\1", rendered)
+    rendered = re.sub(r"[ \t]{2,}", " ", rendered).strip()
+    return rendered
+
+
+def _deterministic_comment_fallback(comment_text: str) -> IgCommentClassification:
+    """Safe rule-based fallback when Gemini classification is unavailable."""
+    if is_emoji_or_reaction_only(comment_text):
+        return IgCommentClassification(category="EMOJI_ONLY", reason="Solo emojis o reacción sin texto.")
+
+    nfd = unicodedata.normalize("NFD", comment_text or "")
+    norm = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn").lower().strip()
+    word_count = len(re.findall(r"\w+", norm))
+
+    if _SPECIFIC_INQUIRY_HINT_RE.search(norm):
+        return IgCommentClassification(
+            category="SPECIFIC_QUESTION",
+            reason="Menciona tema o duda concreta (salud, precios, horarios o protocolo).",
+        )
+
+    has_question = "?" in norm or "¿" in norm
+    if has_question:
+        if word_count <= 7 and re.search(
+            r"\b(?:info|informacion|saber mas|como empiezo|donde veo mas)\b", norm
+        ):
+            return IgCommentClassification(
+                category="GENERAL_INFO",
+                reason="Pregunta general de información.",
+            )
+        return IgCommentClassification(
+            category="SPECIFIC_QUESTION",
+            reason="Pregunta específica de seguidor.",
+        )
+
+    if word_count <= 10 and re.search(
+        r"\b(?:info|informacion|saber mas|mas detalles|me interesa|quiero empezar|como empiezo)\b",
+        norm,
+    ):
+        return IgCommentClassification(
+            category="GENERAL_INFO",
+            reason="Solicitud general de información.",
+        )
+
+    if word_count <= 10 and re.search(
+        r"\b(?:gracias|muchas gracias|mil gracias|agradecida|agradecido|te lo agradezco)\b",
+        norm,
+    ):
+        return IgCommentClassification(
+            category="THANKS",
+            reason="Agradecimiento sin pregunta concreta.",
+        )
+
+    if word_count <= 10 and re.search(
+        r"\b(?:felicidades|felicitaciones|excelente|bravo|genial|me encanto|buenisimo|tremendo|bendiciones|amen|amén)\b",
+        norm,
+    ):
+        return IgCommentClassification(
+            category="PRAISE",
+            reason="Felicitación o elogio corto.",
+        )
+
+    return IgCommentClassification(
+        category="SPECIFIC_QUESTION",
+        reason="Requiere revisión humana por precaución.",
+    )
+
+
+def classify_ig_comment_for_automation(
+    *,
+    comment_text: str,
+    post_context: str = "",
+    api_key: str | None = None,
+    model: str | None = None,
+) -> IgCommentClassification:
+    """Classify a non-keyword IG comment to decide auto-handling vs human admin escalation."""
+    if is_emoji_or_reaction_only(comment_text):
+        return IgCommentClassification(
+            category="EMOJI_ONLY",
+            reason="Solo emojis, símbolos o menciones sin texto.",
+        )
+
+    clean_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+    if not clean_key:
+        return _deterministic_comment_fallback(comment_text)
+
+    client, resolved_model = _resolve_client_and_model(clean_key, model)
+    prompt = (
+        "Clasifica este comentario de Instagram en UNA sola categoría para decidir si se responde automáticamente "
+        "o si se notifica al equipo humano:\n\n"
+        f"Contexto de la publicación: {post_context or 'N/A'}\n"
+        f"Comentario exacto:\n{comment_text.strip()}\n\n"
+        "Reglas estrictas de clasificación:\n"
+        "1. EMOJI_ONLY: solo emojis, risas ('jajaja'), stickers o '@menciones' sin texto significativo.\n"
+        "2. GENERAL_INFO: solicitud general de información o ganas de empezar sin duda específica "
+        "(ej. 'info', 'información', 'hola me gustaría saber más', 'quiero más información', 'me interesa', 'cómo empiezo').\n"
+        "3. THANKS: agradecimiento puro sin pregunta adicional (ej. 'gracias', 'muchas gracias Manuel 🙏').\n"
+        "4. PRAISE: felicitaciones o elogios cortos al contenido sin pregunta adicional "
+        "(ej. 'felicidades', 'excelente video', 'qué buen contenido', 'bravo').\n"
+        "5. SPECIFIC_QUESTION: CUALQUIER comentario que pida información concreta o específica, mencione una condición de salud, "
+        "síntoma, medicamento, dosis, horario, precio, ubicación, reclamo o pregunta puntual (incluso si empieza con 'gracias' o 'felicidades', "
+        "ej. 'Gracias, ¿cuánto cuesta la consulta?' o 'Excelente, ¿sirve para hipotiroidismo?'). "
+        "Ante la duda entre automático y humano, elige SPECIFIC_QUESTION."
+    )
+
+    try:
+        response = client.models.generate_content(
+            model=resolved_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=IgCommentClassification,
+                temperature=0.1,
+            ),
+        )
+        parsed = getattr(response, "parsed", None)
+        if isinstance(parsed, IgCommentClassification):
+            return parsed
+        if response.text:
+            return IgCommentClassification.model_validate_json(response.text)
+    except Exception as exc:
+        logger.warning("Fallo clasificando comentario IG con Gemini; usando fallback determinista: %s", exc)
+
+    return _deterministic_comment_fallback(comment_text)
 
 
 class ResourceSummaryResult(BaseModel):

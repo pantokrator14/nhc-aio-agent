@@ -20,6 +20,10 @@ from drive_service import (
     is_comment_processed,
     mark_comment_processed,
 )
+from gemini_agent import (
+    classify_ig_comment_for_automation,
+    render_auto_comment_reply,
+)
 from meta_publisher import (
     GRAPH_API_BASE_URL,
     _extract_meta_error,
@@ -174,6 +178,36 @@ async def _send_public_reply(
     return True
 
 
+async def _like_comment(
+    client: httpx.AsyncClient,
+    ig_user_id: str,
+    access_token: str,
+    comment_id: str,
+) -> bool:
+    """Best-effort like on an Instagram comment via Meta User Likes endpoint."""
+    endpoint = f"{GRAPH_API_BASE_URL}/{ig_user_id}/likes"
+    try:
+        response = await client.post(
+            endpoint,
+            json={
+                "comment_id": comment_id,
+                "access_token": access_token,
+            },
+        )
+        if response.is_error:
+            logger.info(
+                "No se pudo dar like automático a comment_id=%s (puede requerir permiso instagram_manage_engagement): %s",
+                comment_id,
+                _extract_meta_error(response),
+            )
+            return False
+        logger.info("Like automático aplicado a comment_id=%s.", comment_id)
+        return True
+    except Exception as exc:
+        logger.info("Error aplicando like automático a comment_id=%s: %s", comment_id, exc)
+        return False
+
+
 async def _process_comment_event(
     settings: Settings,
     comment_id: str,
@@ -192,6 +226,9 @@ async def _process_comment_event(
     _INFLIGHT_COMMENT_IDS.add(comment_id)
     dm_sent = False
     reply_sent = False
+    like_sent = False
+    handled_silently = False
+    auto_category = ""
     try:
         already_processed = await asyncio.to_thread(
             is_comment_processed,
@@ -219,7 +256,59 @@ async def _process_comment_event(
             keyword_matched = _keyword_matches(keyword, comment_text)
 
         if not keyword_matched:
-            if interaction_callback is not None and comment_text.strip():
+            if not comment_text.strip():
+                return
+
+            classification = await asyncio.to_thread(
+                classify_ig_comment_for_automation,
+                comment_text=comment_text,
+                api_key=settings.gemini_api_key,
+                model=settings.gemini_model,
+            )
+            category = classification.category
+            if category == "EMOJI_ONLY":
+                auto_category = category
+                handled_silently = True
+                logger.info(
+                    "Comentario solo emojis/reacción detectado en comment_id=%s (user=@%s); "
+                    "se omite respuesta y notificación a Telegram.",
+                    comment_id,
+                    username or "desconocido",
+                )
+                async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                    like_sent = await _like_comment(
+                        client=client,
+                        ig_user_id=settings.ig_user_id,
+                        access_token=active_token,
+                        comment_id=comment_id,
+                    )
+                return
+
+            if category in {"GENERAL_INFO", "THANKS", "PRAISE"}:
+                auto_category = category
+                auto_reply = render_auto_comment_reply(
+                    category,
+                    username=username,
+                    seed=comment_id,
+                )
+                if auto_reply:
+                    logger.info(
+                        "Comentario automático (%s) en comment_id=%s (user=@%s); "
+                        "respondiendo públicamente sin notificar a Telegram.",
+                        category,
+                        comment_id,
+                        username or "desconocido",
+                    )
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+                        reply_sent = await _send_public_reply(
+                            client=client,
+                            access_token=active_token,
+                            comment_id=comment_id,
+                            reply_text=auto_reply,
+                        )
+                    return
+
+            if interaction_callback is not None:
                 await interaction_callback(
                     interaction_type="COMMENT",
                     event_id=comment_id,
@@ -282,7 +371,7 @@ async def _process_comment_event(
             exc,
         )
     finally:
-        if dm_sent or reply_sent:
+        if dm_sent or reply_sent or handled_silently:
             try:
                 await asyncio.to_thread(
                     mark_comment_processed,
@@ -292,6 +381,8 @@ async def _process_comment_event(
                     dm_sent=dm_sent,
                     reply_sent=reply_sent,
                     state_path=settings.state_file_path,
+                    like_sent=like_sent,
+                    auto_category=auto_category,
                 )
             except Exception as mark_exc:
                 logger.exception(

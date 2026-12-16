@@ -1087,6 +1087,8 @@ def mark_comment_processed(
     dm_sent: bool = False,
     reply_sent: bool = False,
     state_path: Path | str | None = None,
+    like_sent: bool = False,
+    auto_category: str = "",
 ) -> None:
     """Record a handled `comment_id` in `state.json` to prevent duplicate replies/DMs."""
     path = _get_state_path(state_path)
@@ -1096,13 +1098,18 @@ def mark_comment_processed(
         except DriveServiceError:
             state = _empty_state()
 
-        state["processed_comments"][str(comment_id)] = {
+        record: dict[str, Any] = {
             "media_id": str(media_id),
             "username": username,
             "dm_sent": dm_sent,
             "reply_sent": reply_sent,
             "processed_at": datetime.now(timezone.utc).isoformat(),
         }
+        if like_sent:
+            record["like_sent"] = True
+        if auto_category:
+            record["auto_category"] = auto_category
+        state["processed_comments"][str(comment_id)] = record
         _save_state_unlocked(state, path)
 
 
