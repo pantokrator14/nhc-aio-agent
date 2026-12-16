@@ -63,10 +63,13 @@ GOOGLE_DOC_MIME_TYPE = "application/vnd.google-apps.document"
 PUBLICATIONS_FOLDER_NAME = "Publicaciones"
 RAW_VIDEOS_FOLDER_NAME = "Videos crudos"
 STATISTICS_FOLDER_NAME = "Estadísticas"
+FINANCE_FOLDER_NAME = "Finanzas"
 _PUBLICATIONS_FOLDER_NAMES = {"publicaciones", "publicaciones finales"}
 _IGNORED_MONTH_SUBFOLDERS = {
     "estadistica",
     "estadisticas",
+    "finanza",
+    "finanzas",
     "videos crudos",
     "video crudo",
     "publicaciones",
@@ -421,6 +424,8 @@ def _empty_state() -> dict[str, Any]:
         "manual_guideline_changes": [],
         "tiktok_weekly_snapshots": {},
         "admin_profiles": {},
+        "invoices": {},
+        "monthly_reports": {},
     }
 
 
@@ -490,6 +495,16 @@ def _normalize_state_shape(data: Any) -> dict[str, Any]:
         "admin_profiles": (
             data["admin_profiles"]
             if isinstance(data.get("admin_profiles"), dict)
+            else {}
+        ),
+        "invoices": (
+            data["invoices"]
+            if isinstance(data.get("invoices"), dict)
+            else {}
+        ),
+        "monthly_reports": (
+            data["monthly_reports"]
+            if isinstance(data.get("monthly_reports"), dict)
             else {}
         ),
     }
@@ -1352,7 +1367,7 @@ def ensure_current_month_folder(
     credentials_path: Path | str | None = None,
     create_if_missing: bool = True,
 ) -> MonthFolderResolution:
-    """Resolve `YYYY/MM` inside `NELHEALTHCOACH Publicaciones`, creating missing folders if enabled."""
+    """Resolve `YYYY/MM` inside `NELHEALTHCOACH`, creating missing folders if enabled."""
     normalized_year = year_str.strip()
     normalized_month = (
         month_str.strip().zfill(2) if month_str.strip().isdigit() else month_str.strip()
@@ -1382,7 +1397,7 @@ def ensure_current_month_folder(
                 raise DriveServiceError(
                     f"No se puede acceder a DRIVE_ROOT_FOLDER_ID={root_folder_id} "
                     f"(HTTP {root_exc.resp.status}). Verifica que el ID sea correcto y que "
-                    f"la carpeta 'NELHEALTHCOACH Publicaciones' esté compartida{email_hint} "
+                    f"la carpeta 'NELHEALTHCOACH' esté compartida{email_hint} "
                     "con permiso de Editor."
                 ) from root_exc
             raise
@@ -1423,6 +1438,21 @@ def ensure_current_month_folder(
                     normalized_month,
                     struct_exc,
                 )
+            try:
+                from billing_service import ensure_finance_subfolders
+
+                ensure_finance_subfolders(
+                    month_folder_id,
+                    credentials_path=creds_path,
+                    create_if_missing=True,
+                )
+            except Exception as fin_exc:
+                logger.debug(
+                    "No se pudo completar subcarpetas de Finanzas en %s/%s: %s",
+                    normalized_year,
+                    normalized_month,
+                    fin_exc,
+                )
 
         logger.debug(
             "Carpeta mensual resuelta: %s/%s -> %s (created=%s)",
@@ -1445,7 +1475,7 @@ def get_current_month_folder_id(
     credentials_path: Path | str | None = None,
     create_if_missing: bool = True,
 ) -> str | None:
-    """Resolve (and optionally create) the `YYYY/MM` subfolder ID inside `NELHEALTHCOACH Publicaciones`."""
+    """Resolve (and optionally create) the `YYYY/MM` subfolder ID inside `NELHEALTHCOACH`."""
     return ensure_current_month_folder(
         root_folder_id=root_folder_id,
         year_str=year_str,
@@ -1520,7 +1550,11 @@ def get_monthly_guidelines(
             ),
             f"list_monthly_guidelines({month_folder_id})",
         )
-        docs = response.get("files", [])
+        docs = [
+            d
+            for d in response.get("files", [])
+            if not _normalize_match_text(str(d.get("name", ""))).startswith("informe de gastos")
+        ]
         if not docs:
             raise DriveServiceError(
                 f"No se encontró ningún Google Doc de pautas en la carpeta del mes ({month_folder_id})."
@@ -1901,7 +1935,11 @@ def get_monthly_doc_metadata(
             ),
             f"get_monthly_doc_metadata({month_folder_id})",
         )
-        docs = response.get("files", [])
+        docs = [
+            d
+            for d in response.get("files", [])
+            if not _normalize_match_text(str(d.get("name", ""))).startswith("informe de gastos")
+        ]
         return dict(docs[0]) if docs else None
     except HttpError as exc:
         raise DriveServiceError(

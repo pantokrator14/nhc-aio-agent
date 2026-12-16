@@ -23,6 +23,8 @@ DEFAULT_TIKTOK_PRIVACY_LEVEL = "PUBLIC_TO_EVERYONE"
 DEFAULT_TIMEZONE = "America/Caracas"
 DEFAULT_WEBSITE_URL = "https://nelhealthcoach.com"
 DEFAULT_RESOURCES_FOLDER_NAME = "Guías PDF y recursos"
+DEFAULT_BILLING_POLL_INTERVAL_MINUTES = 5
+DEFAULT_CURRENCY = "USD"
 DEFAULT_TECH_ADMIN_USERNAMES = ("j_adamm28",)
 DEFAULT_TECH_ADMIN_NAMES = ("Julio José Adam Martínez",)
 
@@ -85,6 +87,8 @@ class Settings:
     webhook_port: int = DEFAULT_WEBHOOK_PORT
     timezone_name: str = DEFAULT_TIMEZONE
     website_url: str = DEFAULT_WEBSITE_URL
+    billing_poll_interval_minutes: int = DEFAULT_BILLING_POLL_INTERVAL_MINUTES
+    default_currency: str = DEFAULT_CURRENCY
 
     base_dir: Path = BASE_DIR
     state_file_path: Path = DEFAULT_STATE_PATH
@@ -210,6 +214,21 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
         os.getenv("WEBSITE_URL", DEFAULT_WEBSITE_URL).strip()
         or DEFAULT_WEBSITE_URL
     )
+    billing_poll_raw = (
+        os.getenv("BILLING_POLL_INTERVAL_MINUTES", "").strip()
+        or os.getenv("POLL_INTERVAL_MINUTES", "").strip()
+        or str(DEFAULT_BILLING_POLL_INTERVAL_MINUTES)
+    )
+    try:
+        billing_poll_interval_minutes = max(1, int(billing_poll_raw))
+    except ValueError as exc:
+        raise ConfigurationError(
+            "BILLING_POLL_INTERVAL_MINUTES debe ser un número entero positivo."
+        ) from exc
+    default_currency = (
+        os.getenv("DEFAULT_CURRENCY", DEFAULT_CURRENCY).strip().upper()
+        or DEFAULT_CURRENCY
+    )
 
     if missing:
         raise ConfigurationError(
@@ -323,6 +342,8 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
         webhook_port=webhook_port,
         timezone_name=timezone_name,
         website_url=website_url,
+        billing_poll_interval_minutes=billing_poll_interval_minutes,
+        default_currency=default_currency,
         base_dir=BASE_DIR,
         state_file_path=DEFAULT_STATE_PATH,
     )

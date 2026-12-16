@@ -397,6 +397,7 @@ async def run_agent(settings: Settings) -> None:
     """Run FastAPI/Uvicorn, Telegram Bot polling, and APScheduler in a single asyncio loop."""
     scheduler = AsyncIOScheduler(timezone=settings.tzinfo)
     scan_lock = asyncio.Lock()
+    billing_scan_lock = asyncio.Lock()
 
     bot_controller = NelHealthCoachBot(
         settings=settings,
@@ -417,7 +418,23 @@ async def run_agent(settings: Settings) -> None:
             if manual:
                 await bot_controller.notify_error(f"Error al escanear Drive: {exc}")
 
+    async def scheduled_billing_scan(*, manual: bool = False) -> None:
+        if billing_scan_lock.locked():
+            if manual:
+                await bot_controller.notify_info(
+                    "⏳ Ya hay un escaneo de facturas en curso; espera unos segundos."
+                )
+            return
+        async with billing_scan_lock:
+            try:
+                await bot_controller.process_all_billing_periods(notify_always=manual)
+            except Exception as exc:
+                logger.exception("Error inesperado escaneando facturas en Drive: %s", exc)
+                if manual:
+                    await bot_controller.notify_error(f"Error al escanear facturas en Drive: {exc}")
+
     bot_controller.scan_callback = scheduled_review
+    bot_controller.billing_scan_callback = scheduled_billing_scan
 
     application = ApplicationBuilder().token(settings.telegram_bot_token).build()
     register_handlers(application, bot_controller)
@@ -490,6 +507,18 @@ async def run_agent(settings: Settings) -> None:
             except Exception as cmt_exc:
                 logger.warning("Error en polling de respaldo para comentarios IG: %s", cmt_exc)
 
+        async def scheduled_weekly_billing_report() -> None:
+            try:
+                await bot_controller.generate_and_save_monthly_expense_report(notify=True)
+            except Exception as exc:
+                logger.exception("Error en resumen semanal de gastos: %s", exc)
+
+        async def scheduled_month_end_billing_report() -> None:
+            try:
+                await bot_controller.generate_and_save_monthly_expense_report(notify=True)
+            except Exception as exc:
+                logger.exception("Error en informe de cierre mensual de gastos: %s", exc)
+
         scheduler.add_job(
             scheduled_review,
             trigger=IntervalTrigger(minutes=DRIVE_POLL_INTERVAL_MINUTES),
@@ -499,9 +528,33 @@ async def run_agent(settings: Settings) -> None:
             max_instances=1,
         )
         scheduler.add_job(
+            scheduled_billing_scan,
+            trigger=IntervalTrigger(minutes=settings.billing_poll_interval_minutes),
+            id="billing_drive_poll_job",
+            replace_existing=True,
+            next_run_time=datetime.now(settings.tzinfo) + timedelta(seconds=30),
+            max_instances=1,
+        )
+        scheduler.add_job(
             scheduled_weekly_metrics,
             trigger=CronTrigger(day_of_week="sun", hour=20, minute=0, timezone=settings.tzinfo),
             id="weekly_metrics_report_job",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=3600,
+        )
+        scheduler.add_job(
+            scheduled_weekly_billing_report,
+            trigger=CronTrigger(day_of_week="sun", hour=20, minute=30, timezone=settings.tzinfo),
+            id="billing_weekly_digest_job",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=3600,
+        )
+        scheduler.add_job(
+            scheduled_month_end_billing_report,
+            trigger=CronTrigger(day="last", hour=21, minute=0, timezone=settings.tzinfo),
+            id="billing_month_end_job",
             replace_existing=True,
             max_instances=1,
             misfire_grace_time=3600,
@@ -577,6 +630,11 @@ async def run_agent(settings: Settings) -> None:
                     BotCommand("guion", "Crear un guion hablado y guardarlo en Drive"),
                     BotCommand("metricas", "Generar informe semanal de métricas"),
                     BotCommand("captures", "Ver captures de TikTok guardados"),
+                    BotCommand("finanzas", "Resumen y comandos de facturación"),
+                    BotCommand("gastos", "Ver desglose de gastos del mes"),
+                    BotCommand("facturas", "Listar facturas registradas del mes"),
+                    BotCommand("check_facturas", "Escanear facturas nuevas en Finanzas"),
+                    BotCommand("informe_gastos", "Generar/actualizar Google Doc de gastos"),
                     BotCommand("token", "Ver vigencia y renovar token de Meta"),
                     BotCommand("id", "Ver tu Chat ID de Telegram"),
                     BotCommand("help", "Guía simple: para qué sirve cada comando"),
@@ -584,16 +642,17 @@ async def run_agent(settings: Settings) -> None:
             )
             await bot_controller._send_admin_message(
                 text=(
-                    "🟢 <b>Agente @nelhealthcoach iniciado</b>\n"
+                    "🟢 <b>Agente All-in-One @nelhealthcoach iniciado</b>\n"
                     f"• Zona horaria: <code>{settings.timezone_name}</code> (Hora Venezuela UTC-4)\n"
-                    f"• Drive YYYY/MM cada {DRIVE_POLL_INTERVAL_MINUTES} min (Reels, Imágenes y carpetas <code>(CARRUSEL)</code>)\n"
+                    f"• Drive <code>NELHEALTHCOACH/YYYY/MM</code> cada {DRIVE_POLL_INTERVAL_MINUTES} min (Redes + Finanzas)\n"
                     "• Ubicación IG fija: <code>California</code>\n"
                     "• Comentarios, DMs y Solicitudes de mensaje IG con respuestas asistidas activados\n"
                     "• Resúmenes diarios de pendientes: 08:30, 12:00 y 20:00 hrs (y /resumen bajo demanda)\n"
-                    "• Monitoreo diario preventivo de META_ACCESS_TOKEN activado\n"
+                    "• Monitoreo diario preventivo de META_ACCESS_TOKEN y Google OAuth activado\n"
                     "• Informe semanal de métricas: Domingos 20:00 hrs (acepta captures de TikTok por chat)\n"
+                    f"• Facturación y gastos: escaneo cada {settings.billing_poll_interval_minutes} min + cierre semanal/mensual\n"
                     f"• Webhook IG en puerto {settings.webhook_port}\n"
-                    "Comandos: /resumen | /check | /recursos | /mensajes | /pautas | /republicar | /cancelar | /calendario | /sugerencias | /guion | /metricas | /captures | /token | /id | /status"
+                    "Comandos: /resumen | /check | /recursos | /mensajes | /pautas | /republicar | /cancelar | /calendario | /sugerencias | /guion | /metricas | /captures | /finanzas | /gastos | /facturas | /check_facturas | /informe_gastos | /token | /id | /status"
                 ),
                 parse_mode=ParseMode.HTML,
             )

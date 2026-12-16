@@ -33,6 +33,9 @@ from telegram.ext import (
     filters,
 )
 
+from billing_bot import BillingBotMixin
+from billing_gemini import compute_month_expense_summary as _compute_month_expense_summary
+from billing_service import get_month_invoices as _get_month_invoices
 from config import Settings
 from drive_service import (
     SPANISH_WEEKDAYS,
@@ -550,8 +553,8 @@ def _format_proposal_html(
     return text
 
 
-class NelHealthCoachBot:
-    """Coordinates multimodal Gemini drafting, Telegram approval, and publication."""
+class NelHealthCoachBot(BillingBotMixin):
+    """Coordinates multimodal Gemini drafting, Telegram approval, publication, and billing."""
 
     def __init__(
         self,
@@ -559,16 +562,19 @@ class NelHealthCoachBot:
         scheduler: AsyncIOScheduler,
         poll_interval_minutes: int = 5,
         scan_callback: Callable[[], Awaitable[None]] | None = None,
+        billing_scan_callback: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         self.settings = settings
         self.scheduler = scheduler
         self.poll_interval_minutes = poll_interval_minutes
         self.scan_callback = scan_callback
+        self.billing_scan_callback = billing_scan_callback
         self.application: Application | None = None
         self.pending_proposals: dict[str, ProposalSession] = {}
         self.awaiting_feedback_proposal_id: str | None = None
         self.awaiting_feedback_by_chat: dict[int, str] = {}
         self.awaiting_dm_edit_by_chat: dict[int, str] = {}
+        self.awaiting_invoice_edit_by_chat: dict[int, str] = {}
         self.cached_unpublished_pautas: dict[str, UnpublishedGuidelineItem] = {}
         self.cached_pautas_month_folder_id: str = ""
         self.cached_pautas_guidelines_text: str = ""
@@ -1719,6 +1725,16 @@ class NelHealthCoachBot:
             await self._handle_summary_callback(update, query, target_id)
             return
 
+        if action in {"inv_confirm", "inv_ignore", "inv_edit"}:
+            if action == "inv_edit":
+                chat_id = update.effective_chat.id if update.effective_chat else self.settings.telegram_admin_chat_id
+                self.awaiting_ig_refine_by_chat.pop(chat_id, None)
+                self.awaiting_ig_reply_by_chat.pop(chat_id, None)
+                self.awaiting_dm_edit_by_chat.pop(chat_id, None)
+                self.awaiting_feedback_by_chat.pop(chat_id, None)
+            await self._handle_invoice_callback(update, query, action, target_id)
+            return
+
         if action in {
             "tt_report",
             "tt_mv_prev",
@@ -2512,6 +2528,9 @@ class NelHealthCoachBot:
             return
         chat_id = update.effective_chat.id if update.effective_chat else self.settings.telegram_admin_chat_id
         actor = self._resolve_admin_actor_name(update)
+
+        if await self._handle_pending_invoice_edit_text(message, chat_id, message.text):
+            return
 
         pending_refine_id = self.awaiting_ig_refine_by_chat.pop(chat_id, None)
         if pending_refine_id:
@@ -4608,7 +4627,13 @@ class NelHealthCoachBot:
             "• /metricas [anterior | semana N | fecha] — Generar informe semanal en Google Docs\n"
             "• /captures — Ver captures de estadísticas de TikTok guardados\n"
             "• /token — Verificar vigencia y renovar <code>META_ACCESS_TOKEN</code>\n"
-            "• /id — Ver tu Chat ID personal",
+            "• /id — Ver tu Chat ID personal\n\n"
+            "💼 <b>Finanzas y Facturación</b>\n"
+            "• /finanzas — Resumen rápido del módulo financiero\n"
+            "• /gastos [MM | YYYY/MM | anterior] — Desglose de gastos por categoría\n"
+            "• /facturas [MM | YYYY/MM | anterior] — Listar facturas registradas\n"
+            "• /check_facturas [MM | YYYY/MM | anterior] — Escanear facturas nuevas en Drive\n"
+            "• /informe_gastos [MM | YYYY/MM | anterior] — Generar/actualizar Google Doc de gastos",
             parse_mode=ParseMode.HTML,
         )
 
@@ -7564,11 +7589,22 @@ class NelHealthCoachBot:
             elif st.days_remaining is not None:
                 token_line = f"• Meta Token: <b>✅ Válido ({st.days_remaining} días restantes)</b>"
 
+        now_ref = self._get_reference_now()
+        bill_year, bill_month = now_ref.strftime("%Y"), now_ref.strftime("%m")
+        bill_invoices = await asyncio.to_thread(
+            _get_month_invoices,
+            bill_year,
+            bill_month,
+            state_path=self.settings.state_file_path,
+        )
+        bill_summary = _compute_month_expense_summary(f"{bill_year}/{bill_month}", bill_invoices)
+
         lines = [
             "<b>📊 Estado del Agente y Cola</b>",
             f"• Propuestas esperando aprobación: <b>{len(pending)}</b>",
             f"• Comentarios/DMs pendientes en memoria: <b>{len(pending_ig)}</b>",
             f"• Publicaciones programadas en cola: <b>{len(scheduled_entries)}</b>",
+            f"• Finanzas ({bill_month}/{bill_year}): <b>{bill_summary.total_invoices}</b> factura(s) · <b>${bill_summary.total_usd:,.2f} USD</b>",
         ]
         if is_tech_caller:
             lines.append(token_line)
@@ -7644,6 +7680,11 @@ def register_handlers(application: Application, bot_controller: NelHealthCoachBo
     application.add_handler(CommandHandler("id", bot_controller.cmd_id))
     application.add_handler(CommandHandler(["resumen", "pendientes_hoy"], bot_controller.cmd_resumen))
     application.add_handler(CommandHandler("status", bot_controller.cmd_status))
+    application.add_handler(CommandHandler("finanzas", bot_controller.cmd_finanzas))
+    application.add_handler(CommandHandler(["gastos", "egresos"], bot_controller.cmd_gastos))
+    application.add_handler(CommandHandler(["facturas", "lista_facturas"], bot_controller.cmd_facturas))
+    application.add_handler(CommandHandler("check_facturas", bot_controller.cmd_check_facturas))
+    application.add_handler(CommandHandler(["informe_gastos", "reporte_gastos"], bot_controller.cmd_informe_gastos))
     application.add_handler(CallbackQueryHandler(bot_controller.handle_callback))
     application.add_handler(
         MessageHandler(

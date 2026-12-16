@@ -1,4 +1,4 @@
-# Guía de Credenciales y Despliegue (`nelhealthcoach-agent`)
+# Guía de Credenciales y Despliegue (`nhc-aio-agent`)
 
 ## 1. Google Drive / Docs OAuth (`credentials/oauth_token.json`)
 
@@ -27,8 +27,8 @@ Cuando la carpeta raíz está en **Mi unidad** (no en una *Unidad compartida*), 
 El repositorio **no** sube `.env` ni `credentials/` (están en `.gitignore`). Cuando actualices credenciales localmente:
 
 ```bash
-scp .env root@TU_IP_DROPLET:/root/nhc-cm-agent/.env
-scp credentials/oauth_token.json root@TU_IP_DROPLET:/root/nhc-cm-agent/credentials/oauth_token.json
+scp .env root@TU_IP_DROPLET:/root/nhc-aio-agent/.env
+scp credentials/oauth_token.json root@TU_IP_DROPLET:/root/nhc-aio-agent/credentials/oauth_token.json
 ssh root@TU_IP_DROPLET "systemctl restart nel-agent"
 ```
 
