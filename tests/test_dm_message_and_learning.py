@@ -749,6 +749,12 @@ class TestAutomatedCommentHandling(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 gemini_agent.classify_ig_comment_for_automation(
+                    comment_text="¿Me puedes ayudar con mis análisis de laboratorio?", api_key=""
+                ).category,
+                "ADVICE_INQUIRY",
+            )
+            self.assertEqual(
+                gemini_agent.classify_ig_comment_for_automation(
                     comment_text="Muchas gracias por el video!", api_key=""
                 ).category,
                 "THANKS",

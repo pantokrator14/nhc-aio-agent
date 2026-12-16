@@ -1829,10 +1829,10 @@ class IgCommentClassification(BaseModel):
             "LOCATION_INQUIRY si pregunta dónde están ubicados, en qué ciudad/país operan o si atienden presencialmente; "
             "GENERAL_INFO si pide información general, 'info', 'quiero saber más' o 'cómo empiezo'; "
             "PLANS_INQUIRY si pregunta por planes, precios, costos, horarios, disponibilidad o cómo agendar consulta; "
-            "ADVICE_INQUIRY si pide un consejo, tip o recomendación sobre salud, alimentación, hábitos, sueño, energía, ayuno o bienestar; "
+            "ADVICE_INQUIRY si pide un consejo, tip, recomendación o revisión de análisis/exámenes de laboratorio sobre salud, alimentación, hábitos, sueño, energía, ayuno o bienestar; "
             "THANKS si es solo agradecimiento ('gracias', 'muchas gracias'); "
             "PRAISE si son felicitaciones o elogios puros ('felicidades', 'excelente video', 'bravo'); "
-            "SPECIFIC_QUESTION si requiere intervención humana (soporte de pagos/citas existentes, reclamos, colaboraciones, interpretación de exámenes o dudas complejas con fármacos)."
+            "SPECIFIC_QUESTION si requiere intervención humana (soporte de pagos/citas existentes, reclamos, colaboraciones o dudas complejas con fármacos/embarazo)."
         )
     )
     reason: str = Field(
@@ -1907,12 +1907,12 @@ _PLANS_SCHEDULE_HINT_RE = re.compile(
 _ADVICE_HINT_RE = re.compile(
     r"\b(?:consejo|consejos|aconsejas|recomiendas|recomendacion|recomendación|"
     r"que\s+(?:puedo|debo|hago|tomo|como|desayuno|ceno)|como\s+(?:hago|mejoro|bajo|subo|duermo|controlo|empiezo)|"
-    r"ayudame|ayúdame|que\s+opinas|tip|tips)\b",
+    r"ayudame|ayúdame|que\s+opinas|tip|tips|analisis|análisis|examen|examenes|exámenes|laboratorio|resultados)\b",
     re.IGNORECASE,
 )
 _HUMAN_ESCALATION_HINT_RE = re.compile(
     r"\b(?:no\s+me\s+llego|no\s+me\s+llegó|ya\s+pague|ya\s+pagué|reembolso|queja|problema\s+con|"
-    r"colaboracion|colaboración|patrocinio|entrevista|examenes|exámenes|laboratorio|"
+    r"colaboracion|colaboración|patrocinio|entrevista|"
     r"metformina|levotiroxina|insulina|medicamento|medicamentos|pastilla|pastillas|embarazo|lactancia)\b",
     re.IGNORECASE,
 )
@@ -2078,15 +2078,16 @@ def classify_ig_comment_for_automation(
         "(ej. 'info', 'información', 'hola me gustaría saber más', 'quiero más información', 'me interesa').\n"
         "4. PLANS_INQUIRY: preguntas sobre planes, precios, costos, horarios, disponibilidad o cómo agendar consulta "
         "(ej. '¿cuánto cuesta la consulta?', '¿qué horarios tienen?', '¿qué planes ofrecen?').\n"
-        "5. ADVICE_INQUIRY: preguntas pidiendo consejos, tips o recomendaciones de salud, alimentación, sueño, ayuno, energía o hábitos "
-        "(ej. '¿qué me aconsejas para dormir mejor?', '¿qué puedo desayunar para el hígado graso?', '¿qué recomiendas para la glucosa?'). "
-        "Para ADVICE_INQUIRY redacta `advice_reply` (2-3 líneas en voz cercana de Manuel): da un consejito breve y abierto (sin diagnosticar ni prescribir dosis) "
-        "y PRIORIZA el CTA para que entre a la página/link de nuestra bio y solicite una sesión individual.\n"
+        "5. ADVICE_INQUIRY: preguntas pidiendo consejos, tips, recomendaciones de salud/alimentación/sueño/ayuno/hábitos "
+        "o ayuda para revisar/interpretar análisis o exámenes de laboratorio "
+        "(ej. '¿qué me aconsejas para dormir mejor?', '¿qué puedo desayunar para el hígado graso?', '¿me puedes revisar mis análisis de laboratorio?'). "
+        "Para ADVICE_INQUIRY redacta `advice_reply` (2-3 líneas en voz cercana de Manuel): da un consejito breve y abierto (sin diagnosticar ni prescribir dosis; "
+        "en análisis de laboratorio señala que cada marcador debe verse en contexto completo) y PRIORIZA el CTA para que entre a la página/link de nuestra bio y solicite una sesión individual.\n"
         "6. THANKS: agradecimiento puro sin pregunta adicional (ej. 'gracias', 'muchas gracias Manuel 🙏').\n"
         "7. PRAISE: felicitaciones o elogios cortos al contenido sin pregunta adicional "
         "(ej. 'felicidades', 'excelente video', 'qué buen contenido', 'bravo').\n"
         "8. SPECIFIC_QUESTION: casos que SÍ requieren intervención humana directa: soporte de pagos/citas ya realizadas, reclamos, "
-        "colaboraciones/prensa, interpretación de exámenes de laboratorio o interacciones con medicamentos/embarazo. "
+        "colaboraciones/prensa o interacciones complejas con medicamentos/embarazo. "
         "Ante duda de soporte o fármacos, elige SPECIFIC_QUESTION."
     )
 
