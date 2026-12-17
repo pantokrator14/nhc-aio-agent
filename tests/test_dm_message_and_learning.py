@@ -803,6 +803,35 @@ class TestAutomatedCommentHandling(unittest.IsolatedAsyncioTestCase):
             interaction_cb.assert_not_awaited()
             self.assertTrue(drive_service.is_comment_processed("cmt_emoji_1", settings.state_file_path))
 
+            # GIF / sticker comments arrive with empty text and should follow the exact same silent like flow
+            interaction_cb_gif = AsyncMock()
+            with patch.object(
+                instagram_webhook, "_like_comment", new=AsyncMock(return_value=True)
+            ) as mock_like_gif, patch.object(
+                instagram_webhook, "_send_public_reply", new=AsyncMock(return_value=True)
+            ) as mock_reply_gif:
+                await instagram_webhook._process_comment_event(
+                    settings=settings,
+                    comment_id="cmt_gif_1",
+                    media_id="media_any",
+                    comment_text="",
+                    username="gif_fan",
+                    from_id="u_gif",
+                    interaction_callback=interaction_cb_gif,
+                )
+            mock_like_gif.assert_awaited_once()
+            mock_reply_gif.assert_not_awaited()
+            interaction_cb_gif.assert_not_awaited()
+            self.assertTrue(drive_service.is_comment_processed("cmt_gif_1", settings.state_file_path))
+
+            # Verify auto-reply pools avoid repetitive "real" clichés
+            for cat_pool in gemini_agent._AUTO_REPLY_POOLS.values():
+                for phrase in cat_pool:
+                    low = phrase.lower()
+                    self.assertNotIn("comida real", low)
+                    self.assertNotIn("contenido real", low)
+                    self.assertNotIn("nutrición real", low)
+
     async def test_auto_reply_categories_and_specific_question_escalation(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)

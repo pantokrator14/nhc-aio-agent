@@ -1208,7 +1208,7 @@ async def fetch_media_comments_for_polling(
                         continue
                     cid = str(comment.get("id", "")).strip()
                     text = str(comment.get("text", "") or "").strip()
-                    if not cid or not text:
+                    if not cid:
                         continue
 
                     from_obj = comment.get("from") if isinstance(comment.get("from"), dict) else {}

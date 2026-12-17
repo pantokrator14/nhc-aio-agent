@@ -256,9 +256,6 @@ async def _process_comment_event(
             keyword_matched = _keyword_matches(keyword, comment_text)
 
         if not keyword_matched:
-            if not comment_text.strip():
-                return
-
             classification = await asyncio.to_thread(
                 classify_ig_comment_for_automation,
                 comment_text=comment_text,
@@ -270,7 +267,7 @@ async def _process_comment_event(
                 auto_category = category
                 handled_silently = True
                 logger.info(
-                    "Comentario solo emojis/reacción detectado en comment_id=%s (user=@%s); "
+                    "Comentario solo emojis/GIF/reacción detectado en comment_id=%s (user=@%s); "
                     "se omite respuesta y notificación a Telegram.",
                     comment_id,
                     username or "desconocido",

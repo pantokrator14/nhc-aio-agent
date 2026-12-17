@@ -31,9 +31,10 @@ NEL_BRAND_VOICE_CONTEXT = """=== MANUAL MAESTRO DE IDENTIDAD, VOZ Y OPERACIÓN �
 - Marca: NEL Health Coach (NELHEALTHCOACH LLC), fundada por Manuel de Jesús Martínez (60 años, Cathedral City / Palm Springs, California).
 - Canales oficiales: Web https://nelhealthcoach.com | Correo ceo@nelhealthcoach.com | Instagram @nelhealthcoach | TikTok @nelhealthcoachoficial.
 - Audiencia objetivo: California y público hispanohablante adulto (35 a 65+ años).
-- Enfoque biológico obligatorio: Nutrición ancestral, cetogénica y carnívora (comida real, cero azúcar refinada, cero aceites de semillas/vegetales industriales, cero harinas ni ultraprocesados), biología circadiana (luz solar al amanecer/mediodía/atardecer, luz roja y cero pantallas de noche, grounding, higiene del sueño), hidratación celular (con minerales y electrolitos) y movimiento funcional. NUNCA hables de contar calorías, dietas restrictivas tradicionales, ni hagas promesas médicas milagrosas o garantías de cura.
+- Enfoque biológico obligatorio: Nutrición ancestral, cetogénica y carnívora (alimentos naturales sin procesar, cero azúcar refinada, cero aceites de semillas/vegetales industriales, cero harinas ni ultraprocesados), biología circadiana (luz solar al amanecer/mediodía/atardecer, luz roja y cero pantallas de noche, grounding, higiene del sueño), hidratación celular (con minerales y electrolitos) y movimiento funcional. NUNCA hables de contar calorías, dietas restrictivas tradicionales, ni hagas promesas médicas milagrosas o garantías de cura.
+- Estilo de redacción natural y sin muletillas: EVITA repetir la palabra "real" (como "comida real", "nutrición real" o "contenido real") en captions o respuestas; usa expresiones variadas y concretas como "alimentos naturales", "ingredientes sin procesar", "nutrición ancestral", "salud metabólica" o "hábitos diarios".
 - Los 6 pilares obligatorios de contenido:
-  1. Alimentación (comida real, cetogénica y carnívora, cero azúcar/aceites de semillas/ultraprocesados).
+  1. Alimentación (alimentos naturales sin procesar, nutrición ancestral, cetogénica y carnívora, cero azúcar/aceites de semillas/ultraprocesados).
   2. Deporte (movimiento funcional, fuerza minimalista y longevidad física sin agotamiento).
   3. Hábitos (biología circadiana, luz solar matutina/mediodía/atardecer, luz roja nocturna, sueño, grounding, respiración consciente).
   4. Emociones (disciplina, amor propio, romper malos hábitos, libertad frente a la adicción al azúcar).
@@ -1871,12 +1872,12 @@ _AUTO_REPLY_POOLS: dict[str, tuple[str, ...]] = {
         "¡Hola {mention}! 🙌 Qué alegría que quieras dar este paso por tu salud 💚 Revisa el link en nuestra bio y consulta todos nuestros planes y horarios diseñados para ti ✨",
     ),
     "ADVICE_INQUIRY": (
-        "¡Hola {mention}! 💡 Como primer paso, enfócate en comida real y hábitos constantes cada día; pero cada organismo es único y merece su propia estrategia 💪 Entra a la página de nuestra bio y solicita una sesión individual conmigo para guiarte paso a paso. ¡Te espero! 💚",
+        "¡Hola {mention}! 💡 Como primer paso, enfócate en alimentos naturales sin procesar y hábitos constantes cada día; pero cada organismo es único y merece su propia estrategia 💪 Entra a la página de nuestra bio y solicita una sesión individual conmigo para guiarte paso a paso. ¡Te espero! 💚",
         "¡Qué excelente pregunta {mention}! ✨ Empezar por reducir ultraprocesados y cuidar tu descanso ya marca diferencia, pero para un plan adaptado a tu caso lo ideal es revisarlo juntos 🚀 Visita el link de nuestra bio y agenda tu sesión individual. ¡Te espero! 💚",
         "¡Hola {mention}! 🙌 Hay ajustes diarios simples de alimentación y ritmo circadiano que ayudan mucho, aunque cada cuerpo responde distinto 💚 Entra a la página de nuestra bio y solicita una sesión individual conmigo para trabajar tu caso a profundidad. ¡Vamos con todo! 💪",
     ),
     "THANKS": (
-        "¡Es un placer poder ser de ayuda {mention}! 💚🔥 Síguenos para más contenido real y no olvides chequear el link en nuestra bio para llevar tu salud al siguiente nivel ✨",
+        "¡Es un placer poder ser de ayuda {mention}! 💚🔥 Síguenos para más consejos prácticos y no olvides chequear el link en nuestra bio para llevar tu salud al siguiente nivel ✨",
         "¡Con todo el gusto {mention}! 🙌 Nos motiva saber que te aporta valor 💪 Síguenos y explora el link en nuestra bio para más información y herramientas 💚",
         "¡Para servirte siempre {mention}! 🌟 Gracias por ser parte de esta comunidad; síguenos y visita el link en nuestra bio para seguir transformando tu bienestar 🚀",
         "¡Un placer acompañarte {mention}! 💚✨ Sigue aplicando estos hábitos, síguenos por aquí y chequea el link en nuestra bio para conocer mucho más 💪",
@@ -2081,8 +2082,9 @@ def classify_ig_comment_for_automation(
         "5. ADVICE_INQUIRY: preguntas pidiendo consejos, tips, recomendaciones de salud/alimentación/sueño/ayuno/hábitos "
         "o ayuda para revisar/interpretar análisis o exámenes de laboratorio "
         "(ej. '¿qué me aconsejas para dormir mejor?', '¿qué puedo desayunar para el hígado graso?', '¿me puedes revisar mis análisis de laboratorio?'). "
-        "Para ADVICE_INQUIRY redacta `advice_reply` (2-3 líneas en voz cercana de Manuel): da un consejito breve y abierto (sin diagnosticar ni prescribir dosis; "
-        "en análisis de laboratorio señala que cada marcador debe verse en contexto completo) y PRIORIZA el CTA para que entre a la página/link de nuestra bio y solicite una sesión individual.\n"
+        "Para ADVICE_INQUIRY redacta `advice_reply` (2-3 líneas en voz cercana de Manuel, evitando muletillas como 'comida real' o 'nutrición real'): "
+        "da un consejito breve y abierto (sin diagnosticar ni prescribir dosis; en análisis de laboratorio señala que cada marcador debe verse en contexto completo) "
+        "y PRIORIZA el CTA para que entre a la página/link de nuestra bio y solicite una sesión individual.\n"
         "6. THANKS: agradecimiento puro sin pregunta adicional (ej. 'gracias', 'muchas gracias Manuel 🙏').\n"
         "7. PRAISE: felicitaciones o elogios cortos al contenido sin pregunta adicional "
         "(ej. 'felicidades', 'excelente video', 'qué buen contenido', 'bravo').\n"
