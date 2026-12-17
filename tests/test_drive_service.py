@@ -1042,6 +1042,69 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
             self.assertEqual(len(parsed), 1)
             self.assertTrue(parsed[0].is_marked_published)
 
+    def test_create_or_update_google_doc_embeds_chart_images_and_cleans_up_temp_files(self) -> None:
+        from metrics_charts import generate_weekly_metrics_charts
+
+        charts = generate_weekly_metrics_charts(
+            period_label="semana 3: del 14/12 al 20/12",
+            ig_metrics={
+                "profile": {"username": "nelhealthcoach", "followers_count": 864},
+                "account_insights": {"reach": 184, "views": 379, "accounts_engaged": 29, "total_interactions": 84, "profile_views": 12},
+                "daily_reach": [{"date": "14/12", "reach": 74}, {"date": "15/12", "reach": 50}, {"date": "16/12", "reach": 47}],
+                "posts": [
+                    {"id": "p1", "media_type": "REELS", "caption_preview": "Biología ancestral", "likes": 14, "comments": 3, "insights": {"reach": 41, "views": 66, "saved": 2, "shares": 1, "total_interactions": 20}},
+                ],
+            },
+            meta_ads_metrics=[{"campaign_name": "Promo Test", "clicks": 25, "spend": 12.5}],
+        )
+        self.assertEqual(len(charts), 3)
+        for _, _, png_bytes in charts:
+            self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sa_path = _write_sa_json(Path(tmpdir))
+            mock_drive = MagicMock()
+            mock_drive.files().list().execute.return_value = {"files": []}
+            mock_drive.files().create().execute.side_effect = [
+                {"id": "doc_charts_1", "name": "Informe Semanal"},
+                {"id": "tmp_img_1"},
+                {"id": "tmp_img_2"},
+                {"id": "tmp_img_3"},
+            ]
+            mock_docs = MagicMock()
+            mock_docs.documents().get().execute.return_value = {
+                "body": {
+                    "content": [
+                        {"startIndex": 1, "endIndex": 20, "paragraph": {"elements": [{"textRun": {"content": "Resumen Ejecutivo\n"}}]}},
+                        {"startIndex": 20, "endIndex": 46, "paragraph": {"elements": [{"textRun": {"content": "Desempeño en Instagram\n"}}]}},
+                    ]
+                }
+            }
+            with patch.object(drive_service, "_get_drive_client", return_value=mock_drive), patch.object(
+                drive_service, "_get_docs_client", return_value=mock_docs
+            ):
+                doc_id, created = drive_service.create_or_update_google_doc(
+                    "stats_folder",
+                    "Informe Semanal",
+                    "Resumen Ejecutivo\nDesempeño en Instagram\nDetalles.",
+                    credentials_path=sa_path,
+                    chart_images=charts,
+                )
+
+            self.assertEqual(doc_id, "doc_charts_1")
+            self.assertTrue(created)
+            batch_reqs = mock_docs.documents().batchUpdate.call_args.kwargs["body"]["requests"]
+            inline_imgs = [r["insertInlineImage"] for r in batch_reqs if "insertInlineImage" in r]
+            self.assertEqual(len(inline_imgs), 3)
+            self.assertEqual(inline_imgs[0]["uri"], "https://drive.google.com/uc?export=view&id=tmp_img_1")
+            # Ensure temporary uploaded PNGs are trashed after embedding
+            trashed_calls = [
+                c.kwargs["fileId"]
+                for c in mock_drive.files().update.call_args_list
+                if c.kwargs.get("body") == {"trashed": True}
+            ]
+            self.assertEqual(trashed_calls, ["tmp_img_1", "tmp_img_2", "tmp_img_3"])
+
 
 if __name__ == "__main__":
     unittest.main()

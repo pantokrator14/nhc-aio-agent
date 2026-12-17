@@ -54,6 +54,8 @@ def _make_bot(tmp: Path) -> tuple[NelHealthCoachBot, MagicMock]:
 
     mock_tg_bot.send_message = AsyncMock(side_effect=_send_msg)
     mock_tg_bot.send_document = AsyncMock(return_value=SimpleNamespace(message_id=999))
+    mock_tg_bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=1000))
+    mock_tg_bot.send_media_group = AsyncMock(return_value=[SimpleNamespace(message_id=1001)])
     bot_ctrl.application = SimpleNamespace(bot=mock_tg_bot)
     return bot_ctrl, mock_tg_bot
 
@@ -173,7 +175,17 @@ class TestWeeklyReportAndScriptWorkflows(unittest.IsolatedAsyncioTestCase):
             ), patch("telegram_bot.collect_previous_weekly_reports", return_value=[]), patch(
                 "telegram_bot.get_monthly_guidelines", return_value="PAUTAS"
             ), patch(
-                "telegram_bot.fetch_instagram_weekly_metrics", AsyncMock(return_value={"profile": {}, "posts": []})
+                "telegram_bot.fetch_instagram_weekly_metrics",
+                AsyncMock(
+                    return_value={
+                        "profile": {"username": "nelhealthcoach", "followers_count": 864},
+                        "account_insights": {"reach": 184, "views": 379, "accounts_engaged": 29, "total_interactions": 84, "profile_views": 12},
+                        "daily_reach": [{"date": "11/12", "reach": 37}, {"date": "12/12", "reach": 50}],
+                        "posts": [
+                            {"id": "p1", "media_type": "REELS", "caption_preview": "Fitoncidas", "likes": 12, "comments": 3, "insights": {"reach": 41, "views": 66, "saved": 2, "shares": 1, "total_interactions": 18}}
+                        ],
+                    }
+                ),
             ), patch(
                 "telegram_bot.fetch_meta_ads_weekly_insights", AsyncMock(return_value=[])
             ), patch(
@@ -182,11 +194,13 @@ class TestWeeklyReportAndScriptWorkflows(unittest.IsolatedAsyncioTestCase):
                 "telegram_bot.generate_weekly_metrics_report", return_value=fake_report
             ), patch(
                 "telegram_bot.create_or_update_google_doc", return_value=("doc_999", True)
-            ):
+            ) as mock_doc:
                 await bot_ctrl.generate_and_save_weekly_report(reference_dt=ref_dt)
 
             mem = get_performance_memory(tmp / "state.json")
             self.assertEqual(mem["winning_insights"], fake_report.winning_insights)
+            self.assertGreaterEqual(len(mock_doc.call_args.args[5]), 2)
+            self.assertEqual(mock_tg_bot.send_media_group.call_count, 2)
             self.assertEqual(mock_tg_bot.send_message.call_count, 2)
             sent_text = mock_tg_bot.send_message.call_args_list[0].kwargs["text"]
             self.assertIn("https://docs.google.com/document/d/doc_999/edit", sent_text)

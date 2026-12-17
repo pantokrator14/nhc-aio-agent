@@ -4424,12 +4424,139 @@ def _replace_google_doc_text_via_docs_api(
         )
 
 
+def _embed_chart_images_in_doc(
+    drive_service: Resource,
+    folder_id: str,
+    doc_id: str,
+    chart_images: list[tuple[str, str, bytes]],
+    credentials_path: Path | str | None = None,
+) -> None:
+    """Upload PNG charts temporarily, embed them inside `doc_id` via Docs API, and clean up Drive."""
+    if not chart_images:
+        return
+
+    uploaded_temp_ids: list[str] = []
+    chart_urls: list[tuple[str, str]] = []
+    try:
+        for filename, caption, png_bytes in chart_images:
+            if not png_bytes:
+                continue
+            media = MediaInMemoryUpload(png_bytes, mimetype="image/png", resumable=False)
+            created = _execute_with_retry(
+                drive_service.files().create(
+                    body={"name": f"_tmp_{filename}", "parents": [folder_id]},
+                    media_body=media,
+                    fields="id",
+                    supportsAllDrives=True,
+                ),
+                f"upload_chart_tmp({filename})",
+            )
+            img_id = str(created["id"])
+            uploaded_temp_ids.append(img_id)
+            _execute_with_retry(
+                drive_service.permissions().create(
+                    fileId=img_id,
+                    body={"role": "reader", "type": "anyone"},
+                    supportsAllDrives=True,
+                ),
+                f"share_chart_tmp({img_id})",
+            )
+            chart_urls.append((caption.strip() or filename, f"https://drive.google.com/uc?export=view&id={img_id}"))
+
+        if not chart_urls:
+            return
+
+        docs_service = _get_docs_client(credentials_path)
+        doc = _execute_with_retry(
+            docs_service.documents().get(documentId=doc_id),
+            f"docs_get_for_charts({doc_id})",
+        )
+        content = doc.get("body", {}).get("content", [])
+        doc_end_index = content[-1].get("endIndex", 1) if content else 1
+        insert_idx = max(1, doc_end_index - 1)
+        for element in content:
+            para = element.get("paragraph")
+            if not para:
+                continue
+            para_text = "".join(
+                (el.get("textRun") or {}).get("content", "")
+                for el in para.get("elements", [])
+            ).strip()
+            norm = _normalize_match_text(para_text)
+            if norm.startswith("desempeno en instagram") or norm.startswith("rendimiento en instagram"):
+                insert_idx = int(element.get("startIndex", insert_idx))
+                break
+
+        requests: list[dict[str, Any]] = []
+        cursor = insert_idx
+        heading_text = "Gráficos de Rendimiento\n"
+        requests.append({"insertText": {"location": {"index": cursor}, "text": heading_text}})
+        requests.append(
+            {
+                "updateTextStyle": {
+                    "range": {"startIndex": cursor, "endIndex": cursor + _utf16_len(heading_text.rstrip("\n"))},
+                    "textStyle": {"bold": True, "fontSize": {"magnitude": 13, "unit": "PT"}},
+                    "fields": "bold,fontSize",
+                }
+            }
+        )
+        cursor += _utf16_len(heading_text)
+
+        for caption, url in chart_urls:
+            cap_line = f"{caption}\n"
+            requests.append({"insertText": {"location": {"index": cursor}, "text": cap_line}})
+            requests.append(
+                {
+                    "updateTextStyle": {
+                        "range": {"startIndex": cursor, "endIndex": cursor + _utf16_len(cap_line.rstrip("\n"))},
+                        "textStyle": {"bold": True},
+                        "fields": "bold",
+                    }
+                }
+            )
+            cursor += _utf16_len(cap_line)
+            requests.append(
+                {
+                    "insertInlineImage": {
+                        "location": {"index": cursor},
+                        "uri": url,
+                        "objectSize": {"width": {"magnitude": 468, "unit": "PT"}},
+                    }
+                }
+            )
+            cursor += 1
+            requests.append({"insertText": {"location": {"index": cursor}, "text": "\n\n"}})
+            cursor += 2
+
+        _execute_with_retry(
+            docs_service.documents().batchUpdate(documentId=doc_id, body={"requests": requests}),
+            f"docs_insert_charts({doc_id})",
+        )
+    except Exception as exc:
+        logger.warning("No se pudieron incrustar gráficos en Google Doc %s: %s", doc_id, exc)
+    finally:
+        for tmp_id in uploaded_temp_ids:
+            try:
+                _execute_with_retry(
+                    drive_service.files().update(
+                        fileId=tmp_id,
+                        body={"trashed": True},
+                        fields="id",
+                        supportsAllDrives=True,
+                    ),
+                    f"cleanup_chart_tmp({tmp_id})",
+                )
+            except Exception:
+                pass
+
+
 def create_or_update_google_doc(
     folder_id: str,
     doc_title: str,
     plain_text_content: str,
     bold_prefixes: tuple[str, ...] = (),
     credentials_path: Path | str | None = None,
+    chart_images: list[tuple[str, str, bytes]] | None = None,
 ) -> tuple[str, bool]:
     """Create a Google Doc in `folder_id` or overwrite an existing one with the same title."""
     lines = plain_text_content.splitlines()
@@ -4468,6 +4595,14 @@ def create_or_update_google_doc(
                     plain_text_content,
                     credentials_path=credentials_path,
                 )
+            if chart_images:
+                _embed_chart_images_in_doc(
+                    service,
+                    folder_id,
+                    existing_id,
+                    chart_images,
+                    credentials_path=credentials_path,
+                )
             logger.info("Documento '%s' actualizado en Drive (id=%s).", doc_title, existing_id)
             return existing_id, False
 
@@ -4485,6 +4620,14 @@ def create_or_update_google_doc(
             f"create_google_doc({doc_title})",
         )
         new_id = str(created["id"])
+        if chart_images:
+            _embed_chart_images_in_doc(
+                service,
+                folder_id,
+                new_id,
+                chart_images,
+                credentials_path=credentials_path,
+            )
         logger.info("Documento '%s' creado en Drive (id=%s, folder=%s).", doc_title, new_id, folder_id)
         return new_id, True
     except HttpError as exc:

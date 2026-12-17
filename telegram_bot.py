@@ -21,7 +21,7 @@ from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
@@ -154,6 +154,7 @@ from meta_ads_service import (
     list_accessible_ad_accounts,
     promote_instagram_post,
 )
+from metrics_charts import generate_weekly_metrics_charts
 from meta_publisher import (
     MetaTokenStatus,
     check_and_refresh_meta_token,
@@ -1082,6 +1083,64 @@ class NelHealthCoachBot(BillingBotMixin):
                     chat_id,
                     exc,
                 )
+        return sent_any
+
+    async def _broadcast_admin_photos(
+        self,
+        charts: list[tuple[str, str, bytes]],
+    ) -> bool:
+        if not charts or self.application is None:
+            return False
+        bot = self.application.bot
+        can_media_group = hasattr(bot, "send_media_group") and len(charts) >= 2
+        can_single_photo = hasattr(bot, "send_photo")
+        if not can_media_group and not can_single_photo:
+            return False
+
+        sent_any = False
+        for chat_id in self.settings.telegram_admin_chat_ids:
+            try:
+                if can_media_group:
+                    media_group = []
+                    for idx, (filename, caption, png_bytes) in enumerate(charts[:10]):
+                        bio = BytesIO(png_bytes)
+                        bio.name = filename
+                        media_group.append(
+                            InputMediaPhoto(
+                                media=bio,
+                                caption=html.escape(caption[:1024]) if idx == 0 else None,
+                                parse_mode=ParseMode.HTML if idx == 0 else None,
+                            )
+                        )
+                    await bot.send_media_group(chat_id=chat_id, media=media_group)
+                    sent_any = True
+                    continue
+            except Exception as exc:
+                logger.warning(
+                    "send_media_group falló para chat_id=%s (%s); intentando send_photo individual.",
+                    chat_id,
+                    exc,
+                )
+
+            if can_single_photo:
+                for filename, caption, png_bytes in charts:
+                    try:
+                        bio = BytesIO(png_bytes)
+                        bio.name = filename
+                        await bot.send_photo(
+                            chat_id=chat_id,
+                            photo=bio,
+                            caption=html.escape(caption[:1024]) if caption else None,
+                            parse_mode=ParseMode.HTML if caption else None,
+                        )
+                        sent_any = True
+                    except Exception as photo_exc:
+                        logger.warning(
+                            "No se pudo enviar gráfico '%s' a chat_id=%s: %s",
+                            filename,
+                            chat_id,
+                            photo_exc,
+                        )
         return sent_any
 
     async def _send_admin_message(
@@ -4519,17 +4578,35 @@ class NelHealthCoachBot(BillingBotMixin):
             self.settings.state_file_path,
         )
 
+        charts: list[tuple[str, str, bytes]] = []
+        try:
+            charts = await asyncio.to_thread(
+                generate_weekly_metrics_charts,
+                period_label=f"semana {week_num}: {period_short}",
+                ig_metrics=ig_metrics,
+                meta_ads_metrics=meta_ads_metrics,
+                tiktok_videos=tiktok_videos,
+                tiktok_captures=tiktok_captures,
+            )
+        except Exception as chart_exc:
+            logger.warning("No se pudieron generar gráficos visuales del informe semanal: %s", chart_exc)
+
         folder_url = f"https://drive.google.com/drive/folders/{stats_folder_id}"
         captures_note = (
             f"\n📸 <b>Captures de TikTok incluidos:</b> {len(tiktok_captures)}"
             if tiktok_captures
             else ""
         )
+        charts_note = (
+            f"\n📈 <b>Gráficos incluidos:</b> {len(charts)} imagen(es) en el Doc y en el chat"
+            if charts
+            else ""
+        )
         extra_note = (
             f"\n📅 <i>Incluye Resumen Mensual Consolidado de {month_label}.</i>"
             if is_month_end
             else ""
-        ) + captures_note
+        ) + captures_note + charts_note
 
         try:
             doc_id, created = await asyncio.to_thread(
@@ -4549,6 +4626,7 @@ class NelHealthCoachBot(BillingBotMixin):
                     "Recomendaciones:",
                 ),
                 creds,
+                charts or None,
             )
         except DriveServiceError as drive_exc:
             logger.warning(
@@ -4556,6 +4634,7 @@ class NelHealthCoachBot(BillingBotMixin):
                 stats_folder_id,
                 drive_exc,
             )
+            await self._broadcast_admin_photos(charts)
             safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", report_title).strip("_") or "informe_semanal"
             doc_sent = await self._broadcast_admin_document(
                 document_bytes=report.report_document_text.encode("utf-8"),
@@ -4588,11 +4667,17 @@ class NelHealthCoachBot(BillingBotMixin):
 
         doc_url = f"https://docs.google.com/document/d/{doc_id}/edit"
         verb = "creado" if created else "actualizado"
+        await self._broadcast_admin_photos(charts)
+        summary_block = (
+            f"\n\n📝 <b>Resumen rápido:</b>\n{html.escape(report.executive_summary)}"
+            if report.executive_summary.strip()
+            else ""
+        )
         await self._send_admin_message(
             f"📊 <b>Informe Semanal de Métricas {verb}</b>\n\n"
             f"📄 <b>Documento:</b> <code>{html.escape(report_title)}</code>\n"
             f"📁 <b>Ubicación:</b> <code>{year_str}/{month_str}/{html.escape(STATISTICS_FOLDER_NAME)}</code>"
-            f"{extra_note}\n\n"
+            f"{extra_note}{summary_block}\n\n"
             f"🔗 <a href=\"{doc_url}\">Abrir informe en Google Docs</a>\n"
             f"📂 <a href=\"{folder_url}\">Abrir carpeta {html.escape(STATISTICS_FOLDER_NAME)}</a>"
         )
@@ -5041,6 +5126,64 @@ class NelHealthCoachBot(BillingBotMixin):
                 logger.warning("No se pudo enviar resumen diario a chat_id=%s: %s", chat_id, exc)
         if not sent_any:
             logger.debug("Resumen '%s': sin pendientes; no se envía notificación.", slot_label)
+        return sent_any
+
+    async def _broadcast_admin_photos(
+        self,
+        charts: list[tuple[str, str, bytes]],
+    ) -> bool:
+        if not charts or self.application is None:
+            return False
+        bot = self.application.bot
+        can_media_group = hasattr(bot, "send_media_group") and len(charts) >= 2
+        can_single_photo = hasattr(bot, "send_photo")
+        if not can_media_group and not can_single_photo:
+            return False
+
+        sent_any = False
+        for chat_id in self.settings.telegram_admin_chat_ids:
+            try:
+                if can_media_group:
+                    media_group = []
+                    for idx, (filename, caption, png_bytes) in enumerate(charts[:10]):
+                        bio = BytesIO(png_bytes)
+                        bio.name = filename
+                        media_group.append(
+                            InputMediaPhoto(
+                                media=bio,
+                                caption=html.escape(caption[:1024]) if idx == 0 else None,
+                                parse_mode=ParseMode.HTML if idx == 0 else None,
+                            )
+                        )
+                    await bot.send_media_group(chat_id=chat_id, media=media_group)
+                    sent_any = True
+                    continue
+            except Exception as exc:
+                logger.warning(
+                    "send_media_group falló para chat_id=%s (%s); intentando send_photo individual.",
+                    chat_id,
+                    exc,
+                )
+
+            if can_single_photo:
+                for filename, caption, png_bytes in charts:
+                    try:
+                        bio = BytesIO(png_bytes)
+                        bio.name = filename
+                        await bot.send_photo(
+                            chat_id=chat_id,
+                            photo=bio,
+                            caption=html.escape(caption[:1024]) if caption else None,
+                            parse_mode=ParseMode.HTML if caption else None,
+                        )
+                        sent_any = True
+                    except Exception as photo_exc:
+                        logger.warning(
+                            "No se pudo enviar gráfico '%s' a chat_id=%s: %s",
+                            filename,
+                            chat_id,
+                            photo_exc,
+                        )
         return sent_any
 
     async def _handle_summary_callback(

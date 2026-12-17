@@ -383,8 +383,10 @@ async def fetch_instagram_weekly_metrics(
     until_dt: datetime,
     limit: int = 50,
 ) -> dict[str, Any]:
-    """Fetch Instagram profile summary and post-level insights within `[since_dt, until_dt]`."""
+    """Fetch Instagram profile summary, account-level insights, daily reach, and post insights within `[since_dt, until_dt]`."""
     profile: dict[str, Any] = {}
+    account_insights: dict[str, int] = {}
+    daily_reach: list[dict[str, Any]] = []
     posts_in_range: list[dict[str, Any]] = []
 
     try:
@@ -398,6 +400,59 @@ async def fetch_instagram_weekly_metrics(
             )
             if not prof_resp.is_error:
                 profile = prof_resp.json()
+
+            since_ts = int(since_dt.timestamp())
+            until_ts = int(until_dt.timestamp())
+            acc_resp = await client.get(
+                f"{GRAPH_API_BASE_URL}/{ig_user_id}/insights",
+                params={
+                    "metric": "reach,views,accounts_engaged,total_interactions,profile_views",
+                    "period": "day",
+                    "metric_type": "total_value",
+                    "since": since_ts,
+                    "until": until_ts,
+                    "access_token": access_token,
+                },
+            )
+            if not acc_resp.is_error:
+                for metric_obj in acc_resp.json().get("data", []):
+                    m_name = str(metric_obj.get("name", "")).strip()
+                    total_val = (metric_obj.get("total_value") or {}).get("value")
+                    if m_name and total_val is not None:
+                        try:
+                            account_insights[m_name] = int(total_val)
+                        except (TypeError, ValueError):
+                            pass
+
+            ts_resp = await client.get(
+                f"{GRAPH_API_BASE_URL}/{ig_user_id}/insights",
+                params={
+                    "metric": "reach",
+                    "period": "day",
+                    "metric_type": "time_series",
+                    "since": since_ts,
+                    "until": until_ts,
+                    "access_token": access_token,
+                },
+            )
+            if not ts_resp.is_error:
+                for metric_obj in ts_resp.json().get("data", []):
+                    if str(metric_obj.get("name", "")).strip() != "reach":
+                        continue
+                    for point in metric_obj.get("values") or []:
+                        end_raw = str(point.get("end_time", "")).strip()
+                        val = point.get("value", 0)
+                        label = end_raw[:10]
+                        if end_raw:
+                            try:
+                                end_dt = datetime.fromisoformat(end_raw.replace("Z", "+00:00"))
+                                label = (end_dt - timedelta(hours=12)).strftime("%d/%m")
+                            except ValueError:
+                                pass
+                        try:
+                            daily_reach.append({"date": label, "reach": int(val or 0)})
+                        except (TypeError, ValueError):
+                            pass
 
             media_resp = await client.get(
                 f"{GRAPH_API_BASE_URL}/{ig_user_id}/media",
@@ -415,7 +470,12 @@ async def fetch_instagram_weekly_metrics(
                     "No se pudo listar media de IG para métricas: %s",
                     _extract_meta_error(media_resp),
                 )
-                return {"profile": profile, "posts": []}
+                return {
+                    "profile": profile,
+                    "account_insights": account_insights,
+                    "daily_reach": daily_reach,
+                    "posts": [],
+                }
 
             raw_media = list(media_resp.json().get("data", []))
             for item in raw_media:
@@ -465,7 +525,12 @@ async def fetch_instagram_weekly_metrics(
     except Exception as exc:
         logger.warning("Error consultando métricas semanales de IG: %s", exc)
 
-    return {"profile": profile, "posts": posts_in_range}
+    return {
+        "profile": profile,
+        "account_insights": account_insights,
+        "daily_reach": daily_reach,
+        "posts": posts_in_range,
+    }
 
 
 async def publish_carousel_to_instagram(
