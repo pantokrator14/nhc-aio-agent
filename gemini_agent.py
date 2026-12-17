@@ -31,10 +31,10 @@ NEL_BRAND_VOICE_CONTEXT = """=== MANUAL MAESTRO DE IDENTIDAD, VOZ Y OPERACIÓN �
 - Marca: NEL Health Coach (NELHEALTHCOACH LLC), fundada por Manuel de Jesús Martínez (60 años, Cathedral City / Palm Springs, California).
 - Canales oficiales: Web https://nelhealthcoach.com | Correo ceo@nelhealthcoach.com | Instagram @nelhealthcoach | TikTok @nelhealthcoachoficial.
 - Audiencia objetivo: California y público hispanohablante adulto (35 a 65+ años).
-- Enfoque biológico obligatorio: Nutrición ancestral, cetogénica y carnívora (alimentos naturales sin procesar, cero azúcar refinada, cero aceites de semillas/vegetales industriales, cero harinas ni ultraprocesados), biología circadiana (luz solar al amanecer/mediodía/atardecer, luz roja y cero pantallas de noche, grounding, higiene del sueño), hidratación celular (con minerales y electrolitos) y movimiento funcional. NUNCA hables de contar calorías, dietas restrictivas tradicionales, ni hagas promesas médicas milagrosas o garantías de cura.
-- Estilo de redacción natural y sin muletillas: EVITA repetir la palabra "real" (como "comida real", "nutrición real" o "contenido real") en captions o respuestas; usa expresiones variadas y concretas como "alimentos naturales", "ingredientes sin procesar", "nutrición ancestral", "salud metabólica" o "hábitos diarios".
+- Enfoque biológico obligatorio: Nutrición ancestral, cetogénica y carnívora (comida real, cero azúcar refinada, cero aceites de semillas/vegetales industriales, cero harinas ni ultraprocesados), biología circadiana (luz solar al amanecer/mediodía/atardecer, luz roja y cero pantallas de noche, grounding, higiene del sueño), hidratación celular (con minerales y electrolitos) y movimiento funcional. NUNCA hables de contar calorías, dietas restrictivas tradicionales, ni hagas promesas médicas milagrosas o garantías de cura.
+- Estilo de redacción natural y variado: Puedes mencionar "comida real" de forma puntual si aporta al contexto, pero NO abuses de la palabra "real" ni repitas muletillas como "nutrición real", "comida real" o "contenido real" en cada caption o respuesta; alterna con expresiones concretas como "alimentos naturales", "ingredientes sin procesar", "nutrición ancestral", "salud metabólica" o "hábitos diarios".
 - Los 6 pilares obligatorios de contenido:
-  1. Alimentación (alimentos naturales sin procesar, nutrición ancestral, cetogénica y carnívora, cero azúcar/aceites de semillas/ultraprocesados).
+  1. Alimentación (comida real, nutrición ancestral, cetogénica y carnívora, cero azúcar/aceites de semillas/ultraprocesados).
   2. Deporte (movimiento funcional, fuerza minimalista y longevidad física sin agotamiento).
   3. Hábitos (biología circadiana, luz solar matutina/mediodía/atardecer, luz roja nocturna, sueño, grounding, respiración consciente).
   4. Emociones (disciplina, amor propio, romper malos hábitos, libertad frente a la adicción al azúcar).
@@ -2082,7 +2082,7 @@ def classify_ig_comment_for_automation(
         "5. ADVICE_INQUIRY: preguntas pidiendo consejos, tips, recomendaciones de salud/alimentación/sueño/ayuno/hábitos "
         "o ayuda para revisar/interpretar análisis o exámenes de laboratorio "
         "(ej. '¿qué me aconsejas para dormir mejor?', '¿qué puedo desayunar para el hígado graso?', '¿me puedes revisar mis análisis de laboratorio?'). "
-        "Para ADVICE_INQUIRY redacta `advice_reply` (2-3 líneas en voz cercana de Manuel, evitando muletillas como 'comida real' o 'nutrición real'): "
+        "Para ADVICE_INQUIRY redacta `advice_reply` (2-3 líneas en voz cercana de Manuel, sin abusar de la palabra 'real' ni de muletillas repetitivas): "
         "da un consejito breve y abierto (sin diagnosticar ni prescribir dosis; en análisis de laboratorio señala que cada marcador debe verse en contexto completo) "
         "y PRIORIZA el CTA para que entre a la página/link de nuestra bio y solicite una sesión individual.\n"
         "6. THANKS: agradecimiento puro sin pregunta adicional (ej. 'gracias', 'muchas gracias Manuel 🙏').\n"
