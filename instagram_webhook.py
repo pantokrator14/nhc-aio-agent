@@ -281,6 +281,38 @@ async def _process_comment_event(
                     )
                 return
 
+            if category == "COMMUNITY_AGREEMENT":
+                auto_category = category
+                handled_silently = True
+                auto_reply = render_auto_comment_reply(
+                    category,
+                    username=username,
+                    seed=comment_id,
+                    custom_reply=classification.community_reply,
+                )
+                logger.info(
+                    "Comentario de apoyo/comunidad (%s) en comment_id=%s (user=@%s); "
+                    "aplicando like y respuesta corta automática sin notificar a Telegram.",
+                    category,
+                    comment_id,
+                    username or "desconocido",
+                )
+                async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+                    like_sent = await _like_comment(
+                        client=client,
+                        ig_user_id=settings.ig_user_id,
+                        access_token=active_token,
+                        comment_id=comment_id,
+                    )
+                    if auto_reply:
+                        reply_sent = await _send_public_reply(
+                            client=client,
+                            access_token=active_token,
+                            comment_id=comment_id,
+                            reply_text=auto_reply,
+                        )
+                return
+
             if category in {
                 "GENERAL_INFO",
                 "LOCATION_INQUIRY",

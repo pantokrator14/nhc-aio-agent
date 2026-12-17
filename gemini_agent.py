@@ -1817,6 +1817,7 @@ IgCommentCategory = Literal[
     "LOCATION_INQUIRY",
     "PLANS_INQUIRY",
     "ADVICE_INQUIRY",
+    "COMMUNITY_AGREEMENT",
     "THANKS",
     "PRAISE",
     "SPECIFIC_QUESTION",
@@ -1828,14 +1829,15 @@ class IgCommentClassification(BaseModel):
 
     category: IgCommentCategory = Field(
         description=(
-            "EMOJI_ONLY si es solo emojis/reacciones/menciones sin texto sustancial; "
+            "EMOJI_ONLY si es solo emojis, GIF, risas, '@menciones' o reacción casual muy corta tipo 'Fu🔥😂', 'uff', 'jaja'; "
             "LOCATION_INQUIRY si pregunta dónde están ubicados, en qué ciudad/país operan o si atienden presencialmente; "
             "GENERAL_INFO si pide información general, 'info', 'quiero saber más' o 'cómo empiezo'; "
             "PLANS_INQUIRY si pregunta por planes, precios, costos, horarios, disponibilidad o cómo agendar consulta; "
-            "ADVICE_INQUIRY si pide un consejo, tip, recomendación o revisión de análisis/exámenes de laboratorio sobre salud, alimentación, hábitos, sueño, energía, ayuno o bienestar; "
+            "ADVICE_INQUIRY si pide un consejo, tip, recomendación o revisión de análisis/exámenes de laboratorio; "
+            "COMMUNITY_AGREEMENT si es un comentario positivo de apoyo, coincidencia con el video, reflexión o ánimo sin pregunta ('Exacto', 'Toma sol. Duerme bien. CAMINAAAA.', 'Estoy contigo amigo, nunca es tarde'); "
             "THANKS si es solo agradecimiento ('gracias', 'muchas gracias'); "
-            "PRAISE si son felicitaciones o elogios puros ('felicidades', 'excelente video', 'bravo'); "
-            "SPECIFIC_QUESTION si requiere intervención humana (soporte de pagos/citas existentes, reclamos, colaboraciones o dudas complejas con fármacos/embarazo)."
+            "PRAISE si son felicitaciones o elogios directos ('felicidades', 'excelente video', 'bravo'); "
+            "SPECIFIC_QUESTION únicamente si requiere intervención humana (soporte de pagos/citas existentes, reclamos, colaboraciones o dudas complejas con fármacos/embarazo)."
         )
     )
     reason: str = Field(
@@ -1848,6 +1850,13 @@ class IgCommentClassification(BaseModel):
             "SOLO cuando category=ADVICE_INQUIRY: respuesta breve de 2-3 líneas en voz de Manuel (@nelhealthcoach) "
             "con un consejito práctico y abierto (sin diagnóstico médico) seguido con prioridad de un llamado claro "
             "a entrar al link/página de nuestra bio para solicitar una sesión individual. Usa {mention} si aplica."
+        ),
+    )
+    community_reply: str = Field(
+        default="",
+        description=(
+            "SOLO cuando category=COMMUNITY_AGREEMENT: respuesta ultra corta y natural de 1 o 2 palabras máximo "
+            "como la escribiría el propio Manuel (ej. '¡Exacto! 💪', '¡Ánimo! 🙌', '¡Así es! 💚', '¡Con todo! 🔥')."
         ),
     )
 
@@ -1878,6 +1887,13 @@ _AUTO_REPLY_POOLS: dict[str, tuple[str, ...]] = {
         "¡Qué excelente pregunta {mention}! ✨ Empezar por reducir ultraprocesados y cuidar tu descanso ya marca diferencia, pero para un plan adaptado a tu caso lo ideal es revisarlo juntos 🚀 Visita el link de nuestra bio y agenda tu sesión individual. ¡Te espero! 💚",
         "¡Hola {mention}! 🙌 Hay ajustes diarios simples de alimentación y ritmo circadiano que ayudan mucho, aunque cada cuerpo responde distinto 💚 Entra a la página de nuestra bio y solicita una sesión individual conmigo para trabajar tu caso a profundidad. ¡Vamos con todo! 💪",
     ),
+    "COMMUNITY_AGREEMENT": (
+        "¡Exacto! 💪",
+        "¡Ánimo! 🙌",
+        "¡Así es! 💚",
+        "¡Con todo! 🔥",
+        "¡Totalmente! 💚",
+    ),
     "THANKS": (
         "¡Es un placer poder ser de ayuda {mention}! 💚🔥 Síguenos para más consejos prácticos y no olvides chequear el link en nuestra bio para llevar tu salud al siguiente nivel ✨",
         "¡Con todo el gusto {mention}! 🙌 Nos motiva saber que te aporta valor 💪 Síguenos y explora el link en nuestra bio para más información y herramientas 💚",
@@ -1893,7 +1909,7 @@ _AUTO_REPLY_POOLS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-_LAUGHTER_RE = re.compile(r"^(?:j[aeiou]+|h[aeiou]+|x+d+|lol)+$", re.IGNORECASE)
+_LAUGHTER_RE = re.compile(r"^(?:j[aeiou]+|h[aeiou]+|x+d+|lol|fu+|uff+|wepa|epa)+$", re.IGNORECASE)
 _LOCATION_HINT_RE = re.compile(
     r"\b(?:donde\s+(?:estan|están|se\s+encuentran|operan|atienden|quedan|viven)|"
     r"en\s+que\s+(?:ciudad|pais|país|estado|parte)|ubicacion|ubicación|ubicados|"
@@ -1960,6 +1976,9 @@ def render_auto_comment_reply(
         low = clean_custom.lower()
         if "bio" in low and ("sesi" in low or "consulta" in low or "agenda" in low):
             return _clean_mention_placeholders(clean_custom, username)
+    if category == "COMMUNITY_AGREEMENT" and clean_custom:
+        if len(clean_custom.split()) <= 4 and "?" not in clean_custom and "¿" not in clean_custom:
+            return clean_custom
 
     pool = _AUTO_REPLY_POOLS.get(category)
     if not pool:
@@ -2035,12 +2054,21 @@ def _deterministic_comment_fallback(comment_text: str) -> IgCommentClassificatio
         )
 
     if word_count <= 10 and re.search(
-        r"\b(?:felicidades|felicitaciones|excelente|bravo|genial|me encanto|buenisimo|tremendo|bendiciones|amen|amén)\b",
+        r"\b(?:felicidades|felicitaciones|excelente|bravo|genial|me encanto|buenisimo|tremendo|bendiciones|amen)\b",
         norm,
     ):
         return IgCommentClassification(
             category="PRAISE",
             reason="Felicitación o elogio corto.",
+        )
+
+    if not has_question and word_count <= 15 and re.search(
+        r"\b(?:exacto|asi es|totalmente|estoy contigo|animo|cierto|verdad|tal cual|de acuerdo)\b",
+        norm,
+    ):
+        return IgCommentClassification(
+            category="COMMUNITY_AGREEMENT",
+            reason="Comentario de apoyo o coincidencia sin pregunta.",
         )
 
     return IgCommentClassification(
@@ -2073,8 +2101,9 @@ def classify_ig_comment_for_automation(
         "o si se notifica al equipo humano:\n\n"
         f"Contexto de la publicación: {post_context or 'N/A'}\n"
         f"Comentario exacto:\n{comment_text.strip()}\n\n"
-        "Reglas estrictas de clasificación:\n"
-        "1. EMOJI_ONLY: solo emojis, risas ('jajaja'), stickers o '@menciones' sin texto significativo.\n"
+        "Reglas estrictas de clasificación (minimiza las notificaciones humanas; solo escala a SPECIFIC_QUESTION cuando realmente haga falta):\n"
+        "1. EMOJI_ONLY: emojis, GIFs (texto vacío), risas ('jajaja'), '@menciones' o reacciones/jerga casual muy corta sin contenido ni pregunta "
+        "(ej. 'Fu🔥😂', 'uff 🔥', 'jaja', 'ok 👍', '👏'). No se responde, solo se da like.\n"
         "2. LOCATION_INQUIRY: preguntas sobre dónde están ubicados, en qué ciudad/país/estado operan o si atienden presencialmente "
         "(ej. '¿dónde se encuentran?', '¿en qué país están?', '¿atienden presencial?').\n"
         "3. GENERAL_INFO: solicitud general de información o ganas de empezar "
@@ -2087,12 +2116,14 @@ def classify_ig_comment_for_automation(
         "Para ADVICE_INQUIRY redacta `advice_reply` (2-3 líneas en voz cercana de Manuel, sin abusar de la palabra 'real' ni de muletillas repetitivas): "
         "da un consejito breve y abierto (sin diagnosticar ni prescribir dosis; en análisis de laboratorio señala que cada marcador debe verse en contexto completo) "
         "y PRIORIZA el CTA para que entre a la página/link de nuestra bio y solicite una sesión individual.\n"
-        "6. THANKS: agradecimiento puro sin pregunta adicional (ej. 'gracias', 'muchas gracias Manuel 🙏').\n"
-        "7. PRAISE: felicitaciones o elogios cortos al contenido sin pregunta adicional "
-        "(ej. 'felicidades', 'excelente video', 'qué buen contenido', 'bravo').\n"
-        "8. SPECIFIC_QUESTION: casos que SÍ requieren intervención humana directa: soporte de pagos/citas ya realizadas, reclamos, "
-        "colaboraciones/prensa o interacciones complejas con medicamentos/embarazo. "
-        "Ante duda de soporte o fármacos, elige SPECIFIC_QUESTION."
+        "6. COMMUNITY_AGREEMENT: comentarios positivos de apoyo, coincidencia con el video, reflexión personal o ánimo hacia Manuel/la comunidad SIN hacer pregunta "
+        "(ej. 'Toma sol. Duerme bien. CAMINAAAA.', 'Estoy contigo amigo! La edad es solo un número y nunca es tarde para empezar!', 'Totalmente de acuerdo'). "
+        "Para COMMUNITY_AGREEMENT redacta `community_reply` de 1 a 2 palabras máximo, súper natural como el propio Manuel (ej. '¡Exacto! 💪', '¡Ánimo! 🙌', '¡Así es! 💚', '¡Con todo! 🔥').\n"
+        "7. THANKS: agradecimiento puro sin pregunta adicional (ej. 'gracias', 'muchas gracias Manuel 🙏').\n"
+        "8. PRAISE: felicitaciones o elogios directos al contenido sin pregunta adicional "
+        "(ej. 'felicidades', 'excelente video', 'qué buen contenido', 'bravo', 'un crack 🔥').\n"
+        "9. SPECIFIC_QUESTION: SOLO casos que SÍ requieren intervención humana directa en Telegram: soporte de pagos/citas ya realizadas, reclamos, "
+        "colaboraciones/prensa o interacciones complejas con medicamentos/embarazo que no sean un simple consejo."
     )
 
     try:

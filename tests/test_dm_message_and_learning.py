@@ -713,6 +713,7 @@ class TestAutomatedCommentHandling(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(gemini_agent.is_emoji_or_reaction_only("👏👏👍"))
         self.assertTrue(gemini_agent.is_emoji_or_reaction_only("  @amigo ❤️🔥  "))
         self.assertTrue(gemini_agent.is_emoji_or_reaction_only("jajaja 😂"))
+        self.assertTrue(gemini_agent.is_emoji_or_reaction_only("Fu🔥😂"))
         self.assertFalse(gemini_agent.is_emoji_or_reaction_only("Hola me gustaría saber más"))
         self.assertFalse(gemini_agent.is_emoji_or_reaction_only("Gracias"))
 
@@ -764,6 +765,12 @@ class TestAutomatedCommentHandling(unittest.IsolatedAsyncioTestCase):
                     comment_text="Felicitaciones Manuel, excelente!", api_key=""
                 ).category,
                 "PRAISE",
+            )
+            self.assertEqual(
+                gemini_agent.classify_ig_comment_for_automation(
+                    comment_text="Estoy contigo amigo, totalmente de acuerdo!", api_key=""
+                ).category,
+                "COMMUNITY_AGREEMENT",
             )
             self.assertEqual(
                 gemini_agent.classify_ig_comment_for_automation(
@@ -909,6 +916,34 @@ class TestAutomatedCommentHandling(unittest.IsolatedAsyncioTestCase):
             mock_reply_q.assert_not_awaited()
             interaction_cb_q.assert_awaited_once()
             self.assertFalse(drive_service.is_comment_processed("cmt_concrete_1", settings.state_file_path))
+
+            # Community agreement comment ("Toma sol. Duerme bien. CAMINAAAA.") -> like + 1-2 word natural reply, NO Telegram alert
+            interaction_cb_comm = AsyncMock()
+            with patch.object(
+                instagram_webhook,
+                "classify_ig_comment_for_automation",
+                return_value=gemini_agent.IgCommentClassification(
+                    category="COMMUNITY_AGREEMENT", reason="Apoyo", community_reply="¡Exacto! 💪"
+                ),
+            ), patch.object(
+                instagram_webhook, "_like_comment", new=AsyncMock(return_value=True)
+            ) as mock_like_comm, patch.object(
+                instagram_webhook, "_send_public_reply", new=AsyncMock(return_value=True)
+            ) as mock_reply_comm:
+                await instagram_webhook._process_comment_event(
+                    settings=settings,
+                    comment_id="cmt_comm_1",
+                    media_id="media_any",
+                    comment_text="Toma sol. Duerme bien. CAMINAAAA.",
+                    username="karemcoro",
+                    from_id="u_comm",
+                    interaction_callback=interaction_cb_comm,
+                )
+            mock_like_comm.assert_awaited_once()
+            mock_reply_comm.assert_awaited_once()
+            self.assertEqual(mock_reply_comm.await_args.kwargs["reply_text"], "¡Exacto! 💪")
+            interaction_cb_comm.assert_not_awaited()
+            self.assertTrue(drive_service.is_comment_processed("cmt_comm_1", settings.state_file_path))
 
 
 if __name__ == "__main__":
