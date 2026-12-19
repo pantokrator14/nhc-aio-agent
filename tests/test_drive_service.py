@@ -1042,6 +1042,42 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
             self.assertEqual(len(parsed), 1)
             self.assertTrue(parsed[0].is_marked_published)
 
+    def test_parse_guidelines_entries_ignores_numbered_lists_inside_caption_and_dm_message(self) -> None:
+        doc_text = (
+            "=== PAUTAS DEL MES ===\n\n"
+            "11. RESPUESTA DOMINADAS - REEL\n"
+            "Fecha: Viernes 18/12/2026\n"
+            "Horario: 19:00 hrs\n"
+            "Pauta en Meta Ads: Orgánico.\n"
+            "Título / Gancho: Gancho\n"
+            "Caption:\n"
+            "Tres claves rápidas:\n"
+            "1. Tiempo.\n"
+            "2. Eficiencia.\n"
+            "3. Fuerza.\n"
+            "Hashtags: #NelHealthCoach #Fuerza\n"
+            "DM automático: Palabra clave 'FUERZA' -> https://nelhealthcoach.com\n"
+            "Respuesta pública: ¡Revisa tu DM!\n"
+            "Mensaje DM:\n"
+            "¡Hola! Pasos:\n"
+            "1. Empieza sin barra: practica sentadillas.\n"
+            "2. Si tienes barra, cuélgate 15 segundos.\n"
+            "3. Dale materia prima al músculo.\n\n"
+            "12. CAMINATA 10ª - HISTORIA\n"
+            "Fecha: Sábado 19/12/2026\n"
+            "Horario: 07:30 hrs\n"
+            "Pauta en Meta Ads: No aplica.\n"
+            "Título / Gancho: Caminata\n"
+        )
+        entries = drive_service.parse_guidelines_entries(doc_text)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0].header, "11. RESPUESTA DOMINADAS - REEL")
+        self.assertIn("1. Tiempo.", entries[0].caption)
+        self.assertIn("3. Fuerza.", entries[0].caption)
+        self.assertIn("1. Empieza sin barra", entries[0].dm_message)
+        self.assertIn("3. Dale materia prima al músculo.", entries[0].dm_message)
+        self.assertEqual(entries[1].header, "12. CAMINATA 10ª - HISTORIA")
+
     def test_create_or_update_google_doc_embeds_chart_images_and_cleans_up_temp_files(self) -> None:
         from metrics_charts import generate_weekly_metrics_charts
 

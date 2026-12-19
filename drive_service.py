@@ -3056,6 +3056,42 @@ def _parse_dm_field(dm_raw: str) -> tuple[bool, str, str]:
     return bool(keyword), keyword, link
 
 
+_ENTRY_START_FIELD_PREFIXES_NORM = (
+    "fecha:",
+    "horario:",
+    "pauta en meta ads:",
+    "titulo / gancho:",
+    "titulo/gancho:",
+)
+_MULTILINE_START_PREFIXES_NORM = (
+    "caption:",
+    "nota / comentario:",
+    "nota/comentario:",
+    "mensaje dm:",
+)
+_SINGLELINE_FIELD_PREFIXES_NORM = (
+    "fecha:",
+    "horario:",
+    "pauta en meta ads:",
+    "titulo / gancho:",
+    "titulo/gancho:",
+    "hashtags:",
+    "dm automatico:",
+    "respuesta publica:",
+)
+
+
+def _has_entry_field_ahead(lines: list[str], start_pos: int) -> bool:
+    """Return True if the immediate next non-empty line starts structured entry metadata."""
+    for idx in range(start_pos, len(lines)):
+        s = lines[idx].strip()
+        if not s:
+            continue
+        norm = _normalize_match_text(s)
+        return any(norm.startswith(prefix) for prefix in _ENTRY_START_FIELD_PREFIXES_NORM)
+    return False
+
+
 def parse_guidelines_entries(
     guidelines_text: str,
     default_tz: tzinfo | None = None,
@@ -3073,17 +3109,32 @@ def parse_guidelines_entries(
     current_cat: Literal["MAIN", "PRO_TIP"] = "MAIN"
     current_title = ""
     current_lines: list[str] = []
+    in_multiline_body = False
 
-    for line in lines[start_idx:]:
+    for idx in range(start_idx, len(lines)):
+        line = lines[idx]
         matched = _match_entry_header(line)
+        is_new_entry = False
         if matched:
+            if not current_header or not in_multiline_body:
+                is_new_entry = True
+            elif _has_entry_field_ahead(lines, idx + 1):
+                is_new_entry = True
+
+        if is_new_entry and matched is not None:
             if current_header:
                 blocks.append((current_header, current_cat, current_title, current_lines))
             current_cat, current_title = matched
             current_header = line.strip()
             current_lines = [line.rstrip()]
+            in_multiline_body = False
         elif current_header:
             current_lines.append(line.rstrip())
+            norm_line = _normalize_match_text(line.strip())
+            if any(norm_line.startswith(p) for p in _MULTILINE_START_PREFIXES_NORM):
+                in_multiline_body = True
+            elif any(norm_line.startswith(p) for p in _SINGLELINE_FIELD_PREFIXES_NORM):
+                in_multiline_body = False
 
     if current_header:
         blocks.append((current_header, current_cat, current_title, current_lines))

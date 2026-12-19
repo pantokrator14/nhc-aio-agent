@@ -3291,9 +3291,12 @@ class NelHealthCoachBot(BillingBotMixin):
             )
 
         if not show_all and published_items:
-            omitted_summary = ", ".join(
-                html.escape(it.entry.header.split("[")[0].strip()) for it in published_items
-            )
+            omitted_names = [
+                _strip_published_marker(it.entry.header)
+                for it in published_items
+                if _strip_published_marker(it.entry.header)
+            ]
+            omitted_summary = ", ".join(html.escape(name) for name in omitted_names)
             lines.append(
                 f"\n✅ <b>Omitidas por ya publicadas ({len(published_items)}):</b> <i>{omitted_summary}</i>\n"
                 "Pulsa <b>Ver todas las del Doc</b> si necesitas inspeccionar o reabrir alguna."
