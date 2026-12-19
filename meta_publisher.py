@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 GRAPH_API_BASE_URL = "https://graph.facebook.com/v21.0"
 DEFAULT_POLL_INTERVAL_SECONDS = 10
 DEFAULT_POLL_TIMEOUT_SECONDS = 180
+DEFAULT_VIDEO_POLL_TIMEOUT_SECONDS = 600
 DEFAULT_PUBLISH_RETRY_DELAYS = (5.0, 10.0)
 
 
@@ -127,30 +128,81 @@ async def _create_media_container(
     return str(creation_id)
 
 
+def _resolve_poll_timeout(
+    timeout_seconds: int | None,
+    *,
+    is_video: bool,
+) -> int:
+    """Return the container polling timeout, extending it automatically for video uploads."""
+    if timeout_seconds is not None:
+        return timeout_seconds
+    return (
+        DEFAULT_VIDEO_POLL_TIMEOUT_SECONDS
+        if is_video
+        else DEFAULT_POLL_TIMEOUT_SECONDS
+    )
+
+
 async def _wait_for_container_ready(
     client: httpx.AsyncClient,
     creation_id: str,
     access_token: str,
     poll_interval: int = DEFAULT_POLL_INTERVAL_SECONDS,
     timeout_seconds: int = DEFAULT_POLL_TIMEOUT_SECONDS,
+    max_transient_errors: int = 3,
 ) -> None:
     endpoint = f"{GRAPH_API_BASE_URL}/{creation_id}"
     deadline = time.monotonic() + timeout_seconds
+    consecutive_errors = 0
 
     while True:
-        response = await client.get(
-            endpoint,
-            params={
-                "fields": "status_code,status",
-                "access_token": access_token,
-            },
-        )
-        if response.is_error:
+        try:
+            response = await client.get(
+                endpoint,
+                params={
+                    "fields": "status_code,status",
+                    "access_token": access_token,
+                },
+            )
+        except httpx.RequestError as exc:
+            consecutive_errors += 1
+            remaining = deadline - time.monotonic()
+            if consecutive_errors <= max_transient_errors and remaining > 0:
+                logger.warning(
+                    "Error de red transitorio consultando contenedor %s (%s/%s): %s. "
+                    "Reintentando...",
+                    creation_id,
+                    consecutive_errors,
+                    max_transient_errors,
+                    exc,
+                )
+                await asyncio.sleep(min(poll_interval, remaining))
+                continue
             raise MetaPublisherError(
-                f"Error al consultar estado del contenedor {creation_id}: "
-                f"{_extract_meta_error(response)}"
+                f"Error de red consultando estado del contenedor {creation_id}: {exc}"
+            ) from exc
+
+        if response.is_error:
+            err_msg = _extract_meta_error(response)
+            if _is_transient_publish_error(response):
+                consecutive_errors += 1
+                remaining = deadline - time.monotonic()
+                if consecutive_errors <= max_transient_errors and remaining > 0:
+                    logger.warning(
+                        "Error transitorio consultando contenedor %s (%s/%s): %s. "
+                        "Reintentando...",
+                        creation_id,
+                        consecutive_errors,
+                        max_transient_errors,
+                        err_msg,
+                    )
+                    await asyncio.sleep(min(poll_interval, remaining))
+                    continue
+            raise MetaPublisherError(
+                f"Error al consultar estado del contenedor {creation_id}: {err_msg}"
             )
 
+        consecutive_errors = 0
         payload = response.json()
         status_code = str(payload.get("status_code", "")).upper()
         logger.info(
@@ -262,14 +314,18 @@ async def publish_to_instagram(
     dm_message: str = "",
     state_path: Path | str | None = None,
     poll_interval: int = DEFAULT_POLL_INTERVAL_SECONDS,
-    timeout_seconds: int = DEFAULT_POLL_TIMEOUT_SECONDS,
+    timeout_seconds: int | None = None,
 ) -> str:
     """Create, poll until FINISHED, publish an Instagram container, and record `media_id`.
 
     Returns:
         The published Instagram `media_id`.
     """
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+    effective_timeout = _resolve_poll_timeout(
+        timeout_seconds,
+        is_video=bool(is_video or media_type == "REELS"),
+    )
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
         creation_id = await _create_media_container(
             client=client,
             ig_user_id=ig_user_id,
@@ -285,7 +341,7 @@ async def publish_to_instagram(
             creation_id=creation_id,
             access_token=access_token,
             poll_interval=poll_interval,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=effective_timeout,
         )
         media_id = await _publish_container(
             client=client,
@@ -548,7 +604,7 @@ async def publish_carousel_to_instagram(
     dm_message: str = "",
     state_path: Path | str | None = None,
     poll_interval: int = DEFAULT_POLL_INTERVAL_SECONDS,
-    timeout_seconds: int = DEFAULT_POLL_TIMEOUT_SECONDS,
+    timeout_seconds: int | None = None,
 ) -> str:
     """Publish an Instagram multi-slide CAROUSEL (2-10 image/video items) and record `media_id`."""
     if not (2 <= len(media_items) <= 10):
@@ -558,8 +614,12 @@ async def publish_carousel_to_instagram(
 
     endpoint = f"{GRAPH_API_BASE_URL}/{ig_user_id}/media"
     child_ids: list[str] = []
+    parent_timeout = _resolve_poll_timeout(
+        timeout_seconds,
+        is_video=any(item_is_video for _, item_is_video in media_items),
+    )
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
         for idx, (media_url, is_video) in enumerate(media_items, start=1):
             child_data: dict[str, Any] = {
                 "is_carousel_item": "true",
@@ -586,7 +646,7 @@ async def publish_carousel_to_instagram(
                 creation_id=child_id,
                 access_token=access_token,
                 poll_interval=poll_interval,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=_resolve_poll_timeout(timeout_seconds, is_video=is_video),
             )
             child_ids.append(child_id)
 
@@ -623,7 +683,7 @@ async def publish_carousel_to_instagram(
             creation_id=parent_id,
             access_token=access_token,
             poll_interval=poll_interval,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=parent_timeout,
         )
         media_id = await _publish_container(
             client=client,
