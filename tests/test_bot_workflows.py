@@ -56,6 +56,7 @@ def _make_bot(tmp: Path) -> tuple[NelHealthCoachBot, MagicMock]:
     mock_tg_bot.send_document = AsyncMock(return_value=SimpleNamespace(message_id=999))
     mock_tg_bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=1000))
     mock_tg_bot.send_media_group = AsyncMock(return_value=[SimpleNamespace(message_id=1001)])
+    mock_tg_bot.delete_message = AsyncMock(return_value=True)
     bot_ctrl.application = SimpleNamespace(bot=mock_tg_bot)
     return bot_ctrl, mock_tg_bot
 
@@ -1987,9 +1988,10 @@ class TestActorDisplayAndRequesterIdentification(unittest.IsolatedAsyncioTestCas
             fake_client = MagicMock()
             fake_client.models.generate_content.side_effect = _fake_generate_content
 
+            thinking_msg = SimpleNamespace(delete=AsyncMock())
             msg = MagicMock()
             msg.text = "Cámbialo a las 19:30"
-            msg.reply_text = AsyncMock()
+            msg.reply_text = AsyncMock(return_value=thinking_msg)
             upd = SimpleNamespace(
                 effective_chat=SimpleNamespace(id=1001),
                 effective_user=SimpleNamespace(
@@ -2006,6 +2008,9 @@ class TestActorDisplayAndRequesterIdentification(unittest.IsolatedAsyncioTestCas
             ):
                 await bot_ctrl.handle_admin_text(upd, SimpleNamespace())
 
+            mock_tg_bot.delete_message.assert_awaited_once_with(chat_id=1001, message_id=601)
+            thinking_msg.delete.assert_awaited_once()
+            mock_tg_bot.edit_message_text.assert_not_awaited()
             self.assertIn("Julio José Adam Martínez", captured_prompt["contents"])
             self.assertIn("dirígete a esta persona como 'Julio'", captured_prompt["contents"])
             self.assertIn("NUNCA asumas que el interlocutor es Manuel", captured_prompt["sys"])

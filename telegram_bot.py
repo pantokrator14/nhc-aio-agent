@@ -1341,6 +1341,46 @@ class NelHealthCoachBot(BillingBotMixin):
             except Exception:
                 pass
 
+    async def _delete_proposal_cards(self, session: ProposalSession) -> None:
+        """Delete prior proposal cards from admin chats so updated versions don't leave clutter."""
+        if self.application is None or not session.admin_messages:
+            session.admin_messages.clear()
+            return
+        bot = self.application.bot
+        for cid, mid in list(session.admin_messages.items()):
+            deleted = False
+            if hasattr(bot, "delete_message"):
+                try:
+                    await bot.delete_message(chat_id=cid, message_id=mid)
+                    deleted = True
+                except Exception as exc:
+                    logger.debug(
+                        "No se pudo borrar tarjeta %s (proposal=%s) en chat_id=%s: %s",
+                        mid,
+                        session.proposal_id,
+                        cid,
+                        exc,
+                    )
+            if not deleted:
+                try:
+                    await bot.edit_message_text(
+                        chat_id=cid,
+                        message_id=mid,
+                        text="<i>(Propuesta reemplazada por versión actualizada)</i>",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=None,
+                    )
+                except Exception:
+                    try:
+                        await bot.edit_message_reply_markup(
+                            chat_id=cid,
+                            message_id=mid,
+                            reply_markup=None,
+                        )
+                    except Exception:
+                        pass
+        session.admin_messages.clear()
+
     def _remove_scheduler_job(self, job_id: str) -> bool:
         """Remove all scheduler jobs matching `job_id` (handles unstarted APScheduler pending lists)."""
         removed = False
@@ -1411,14 +1451,7 @@ class NelHealthCoachBot(BillingBotMixin):
             if old_sess is not None:
                 old_sess.status = "cancelled"
                 if reason_header and old_sess.admin_messages:
-                    try:
-                        await self._sync_proposal_cards(
-                            old_sess,
-                            header=reason_header,
-                            reply_markup=None,
-                        )
-                    except Exception:
-                        await self._clear_session_reply_markups(old_sess)
+                    await self._delete_proposal_cards(old_sess)
                 elif old_sess.admin_messages:
                     await self._clear_session_reply_markups(old_sess)
             cancelled_count += 1
@@ -1890,12 +1923,7 @@ class NelHealthCoachBot(BillingBotMixin):
                 )
                 return
 
-            await self._sync_proposal_cards(
-                session,
-                header=f"⏳ {actor} solicitó aplicar exactamente su instrucción...",
-                reply_markup=None,
-                fallback_query=query,
-            )
+            status_msg = await query.message.reply_text("⏳ Aplicando exactamente tu instrucción...")
             try:
                 prev_dm = session.proposal.dm_message
                 dm_learning_ctx = await asyncio.to_thread(self._load_dm_learning_context_sync)
@@ -1926,6 +1954,11 @@ class NelHealthCoachBot(BillingBotMixin):
                 note = revision.reasoning_message
                 if learned:
                     note = f"{note}\n🧠 Aprendí de tu edición en el DM para futuras propuestas.".strip()
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+                await self._delete_proposal_cards(session)
                 await self._send_session_card(
                     session,
                     header=f"✅ Cambio aplicado exactamente según indicación de {actor}",
@@ -1933,6 +1966,10 @@ class NelHealthCoachBot(BillingBotMixin):
                     reply_markup=self._build_session_keyboard(session, show_force_apply=False),
                 )
             except Exception as exc:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
                 logger.exception("Error forzando cambio en %s: %s", proposal_id, exc)
                 await self.notify_error(f"Error aplicando tu cambio en '{file_name}': {exc}")
             return
@@ -2682,11 +2719,7 @@ class NelHealthCoachBot(BillingBotMixin):
                 previous_dm=prev_dm,
                 feedback=f"Edición directa de {actor} para el DM de '{session.proposal.short_title}'",
             )
-            await self._sync_proposal_cards(
-                session,
-                header=f"🔄 Propuesta anterior reemplazada por edición de DM ({actor})",
-                reply_markup=None,
-            )
+            await self._delete_proposal_cards(session)
             ai_note = f"Mensaje DM actualizado exactamente con el texto de {actor}."
             if learned:
                 ai_note += "\n🧠 Guardé este ejemplo en memoria para que las futuras propuestas generen DMs más acordes a tu estilo."
@@ -2719,7 +2752,7 @@ class NelHealthCoachBot(BillingBotMixin):
             self.awaiting_feedback_proposal_id = None
         session.last_feedback = feedback
         session.revision_history.append(f"[{actor}]: {feedback}")
-        await message.reply_text("🧠 Analizando tu solicitud con criterio estratégico...")
+        thinking_msg = await message.reply_text("🧠 Analizando tu solicitud con criterio estratégico...")
 
         try:
             try:
@@ -2762,11 +2795,11 @@ class NelHealthCoachBot(BillingBotMixin):
                 feedback=feedback,
             )
 
-            await self._sync_proposal_cards(
-                session,
-                header=f"🔄 Propuesta anterior reemplazada por revisión de {actor}",
-                reply_markup=None,
-            )
+            try:
+                await thinking_msg.delete()
+            except Exception:
+                pass
+            await self._delete_proposal_cards(session)
 
             is_alternative = revision.ai_assessment == "ALTERNATIVE_SUGGESTED"
             header = (
@@ -2787,6 +2820,10 @@ class NelHealthCoachBot(BillingBotMixin):
                 ),
             )
         except Exception as exc:
+            try:
+                await thinking_msg.delete()
+            except Exception:
+                pass
             logger.exception("Error reescribiendo propuesta %s: %s", proposal_id, exc)
             self.awaiting_feedback_proposal_id = proposal_id
             self.awaiting_feedback_by_chat[chat_id] = proposal_id
@@ -5390,15 +5427,21 @@ class NelHealthCoachBot(BillingBotMixin):
         for offset in range(14):
             day_dt = now + timedelta(days=offset)
             wd = day_dt.weekday()
+            dkey = day_dt.strftime("%Y-%m-%d")
+            items = by_date.get(dkey, [])
             if wd == 6:  # Domingo: día de informe semanal
-                lines.append(
-                    f"📊 <b>{SPANISH_WEEKDAYS[wd]} {day_dt.strftime('%d/%m')}</b> — <i>Informe semanal de métricas</i>"
-                )
+                if items:
+                    joined = "; ".join(html.escape(txt) for _, txt in items)
+                    lines.append(
+                        f"📊 <b>{SPANISH_WEEKDAYS[wd]} {day_dt.strftime('%d/%m')}</b> — <i>Informe semanal de métricas</i> | {joined}"
+                    )
+                else:
+                    lines.append(
+                        f"📊 <b>{SPANISH_WEEKDAYS[wd]} {day_dt.strftime('%d/%m')}</b> — <i>Informe semanal de métricas</i>"
+                    )
                 continue
 
             expected_slot = "MAIN (Reels)" if wd in {0, 2, 4} else "PRO_TIP"
-            dkey = day_dt.strftime("%Y-%m-%d")
-            items = by_date.get(dkey, [])
             if items:
                 has_unscheduled = any(kind == "unscheduled" for kind, _ in items)
                 has_queued = any(kind == "queued" for kind, _ in items)
