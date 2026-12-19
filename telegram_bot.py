@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
+import inspect
 import json
 import logging
 import re
@@ -84,6 +85,7 @@ from drive_service import (
     get_resources_catalog,
     get_scheduled_times_from_state,
     get_tiktok_weekly_snapshots,
+    get_ui_message_ids,
     guideline_entry_snapshot,
     inspect_guidelines,
     is_comment_processed,
@@ -116,6 +118,7 @@ from drive_service import (
     save_performance_memory,
     save_scheduled_session,
     set_temp_public_link,
+    set_ui_message_id,
     sync_resources_folder,
     unmark_entry_published_in_monthly_doc,
     unmark_guideline_header_published,
@@ -597,6 +600,7 @@ class NelHealthCoachBot(BillingBotMixin):
         self._capture_batch_ids: dict[str, list[str]] = {}
         self.capture_batch_delay_seconds: float = 2.5
         self._known_admin_profiles: dict[int, dict[str, str]] = {}
+        self._awaiting_prompt_messages: dict[int, list[int]] = {}
 
     def _serialize_session(self, session: ProposalSession) -> dict[str, Any]:
         return {
@@ -613,6 +617,9 @@ class NelHealthCoachBot(BillingBotMixin):
             "location_label": session.location_label,
             "initial_dm_message": session.initial_dm_message,
             "dm_feedback_notes": list(session.dm_feedback_notes),
+            "admin_messages": {
+                str(k): int(v) for k, v in (session.admin_messages or {}).items()
+            },
         }
 
     async def _persist_scheduled_session(self, session: ProposalSession) -> None:
@@ -640,6 +647,14 @@ class NelHealthCoachBot(BillingBotMixin):
                 if scheduled_dt.tzinfo is None:
                     scheduled_dt = scheduled_dt.replace(tzinfo=self._get_reference_now().tzinfo)
 
+                raw_admin_msgs = payload.get("admin_messages") or {}
+                restored_admin_msgs: dict[int, int] = {}
+                if isinstance(raw_admin_msgs, dict):
+                    for k_cid, v_mid in raw_admin_msgs.items():
+                        try:
+                            restored_admin_msgs[int(k_cid)] = int(v_mid)
+                        except (TypeError, ValueError):
+                            continue
                 session = ProposalSession(
                     proposal_id=proposal_id,
                     month_folder_id=str(payload.get("month_folder_id", "")),
@@ -654,6 +669,7 @@ class NelHealthCoachBot(BillingBotMixin):
                     location_label="" if proposal.media_type == "STORIES" else "California",
                     initial_dm_message=str(payload.get("initial_dm_message", proposal.dm_message)),
                     dm_feedback_notes=[str(n) for n in (payload.get("dm_feedback_notes") or [])],
+                    admin_messages=restored_admin_msgs,
                 )
             except Exception as exc:
                 logger.warning("No se pudo restaurar sesión programada %s: %s", proposal_id, exc)
@@ -1285,14 +1301,18 @@ class NelHealthCoachBot(BillingBotMixin):
             for s in self.pending_proposals.values()
         )
 
-    async def _send_long_html_message(
+    async def _broadcast_long_html_message(
         self,
         html_text: str,
         reply_markup: InlineKeyboardMarkup | None = None,
-    ) -> int:
-        """Send HTML text safely splitting across paragraphs if longer than Telegram's 4096-char limit."""
+    ) -> dict[int, list[int]]:
+        """Broadcast HTML text across admin chats, splitting safely at Telegram's 4096-char limit."""
         if len(html_text) <= TELEGRAM_MAX_MESSAGE_LENGTH:
-            return await self._send_admin_message(text=html_text, reply_markup=reply_markup)
+            sent_map = await self._broadcast_admin_message(
+                text=html_text,
+                reply_markup=reply_markup,
+            )
+            return {cid: [mid] for cid, mid in sent_map.items()}
 
         chunks: list[str] = []
         current = ""
@@ -1312,11 +1332,27 @@ class NelHealthCoachBot(BillingBotMixin):
         if current:
             chunks.append(current)
 
-        last_msg_id = 0
+        per_chat: dict[int, list[int]] = {}
         for idx, chunk in enumerate(chunks):
             markup = reply_markup if idx == len(chunks) - 1 else None
-            last_msg_id = await self._send_admin_message(text=chunk, reply_markup=markup)
-        return last_msg_id
+            sent_map = await self._broadcast_admin_message(text=chunk, reply_markup=markup)
+            for cid, mid in sent_map.items():
+                per_chat.setdefault(cid, []).append(mid)
+        return per_chat
+
+    async def _send_long_html_message(
+        self,
+        html_text: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> int:
+        """Send HTML text safely splitting across paragraphs if longer than Telegram's 4096-char limit."""
+        per_chat = await self._broadcast_long_html_message(
+            html_text=html_text,
+            reply_markup=reply_markup,
+        )
+        primary_id = self.settings.telegram_admin_chat_id
+        primary_msgs = per_chat.get(primary_id) or next(iter(per_chat.values()), [])
+        return primary_msgs[-1] if primary_msgs else 0
 
     def _active_scheduler_file_ids(self) -> set[str]:
         active_job_ids = {job.id for job in self.scheduler.get_jobs() if job.id.startswith("publish_")}
@@ -1327,6 +1363,139 @@ class NelHealthCoachBot(BillingBotMixin):
                 if fid:
                     file_ids.add(fid)
         return file_ids
+
+    async def _safe_delete_message(self, chat_id: int, message_id: int) -> bool:
+        if self.application is None or not message_id:
+            return False
+        bot = self.application.bot
+        if not hasattr(bot, "delete_message"):
+            return False
+        try:
+            res = bot.delete_message(chat_id=chat_id, message_id=message_id)
+            if inspect.isawaitable(res):
+                await res
+            return True
+        except Exception as exc:
+            logger.debug(
+                "No se pudo borrar mensaje %s en chat_id=%s: %s",
+                message_id,
+                chat_id,
+                exc,
+            )
+            return False
+
+    async def _safe_delete_message_obj(self, msg: Any) -> None:
+        if msg is None or not hasattr(msg, "delete"):
+            return
+        try:
+            res = msg.delete()
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            pass
+
+    async def _delete_query_message(self, query: Any) -> None:
+        if query is None:
+            return
+        await self._safe_delete_message_obj(getattr(query, "message", None))
+
+    async def _edit_query_or_send(
+        self,
+        query: Any,
+        *,
+        text: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> bool:
+        """Edit callback query message in place when possible; return True if edited."""
+        if query is None or len(text) > TELEGRAM_MAX_MESSAGE_LENGTH:
+            return False
+        edit_fn = getattr(query, "edit_message_text", None)
+        if not callable(edit_fn):
+            return False
+        try:
+            res = edit_fn(
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+            if inspect.isawaitable(res):
+                await res
+                return True
+        except Exception as exc:
+            logger.debug("No se pudo editar mensaje en línea (%s); enviando nuevo.", exc)
+        return False
+
+    def _remember_prompt_message(self, chat_id: int, msg: Any) -> None:
+        mid = getattr(msg, "message_id", None)
+        if isinstance(mid, int):
+            self._awaiting_prompt_messages.setdefault(chat_id, []).append(mid)
+
+    async def _clear_prompt_messages(self, chat_id: int) -> None:
+        mids = self._awaiting_prompt_messages.pop(chat_id, [])
+        for mid in mids:
+            await self._safe_delete_message(chat_id, mid)
+
+    async def _replace_ui_message_for_chat(
+        self,
+        kind: str,
+        chat_id: int,
+        new_message_id: int,
+    ) -> None:
+        """Delete the prior tracked UI message of `kind` in `chat_id` and store `new_message_id`."""
+        try:
+            prev_map = await asyncio.to_thread(
+                get_ui_message_ids,
+                kind,
+                self.settings.state_file_path,
+            )
+        except Exception:
+            prev_map = {}
+        prev_mid = prev_map.get(chat_id)
+        if prev_mid and prev_mid != new_message_id:
+            await self._safe_delete_message(chat_id, prev_mid)
+        try:
+            await asyncio.to_thread(
+                set_ui_message_id,
+                kind,
+                chat_id,
+                new_message_id,
+                self.settings.state_file_path,
+            )
+        except Exception as exc:
+            logger.debug("No se pudo guardar ui_message %s/%s: %s", kind, chat_id, exc)
+
+    async def _delete_or_collapse_message_map(
+        self,
+        admin_messages: dict[int, int],
+        *,
+        fallback_text: str | None = None,
+    ) -> None:
+        if self.application is None or not admin_messages:
+            admin_messages.clear()
+            return
+        bot = self.application.bot
+        for cid, mid in list(admin_messages.items()):
+            deleted = await self._safe_delete_message(cid, mid)
+            if not deleted and fallback_text:
+                try:
+                    await bot.edit_message_text(
+                        chat_id=cid,
+                        message_id=mid,
+                        text=fallback_text,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=None,
+                    )
+                except Exception:
+                    try:
+                        await bot.edit_message_reply_markup(
+                            chat_id=cid,
+                            message_id=mid,
+                            reply_markup=None,
+                        )
+                    except Exception:
+                        pass
+        admin_messages.clear()
 
     async def _clear_session_reply_markups(self, session: ProposalSession) -> None:
         if self.application is None or not session.admin_messages:
@@ -1343,43 +1512,14 @@ class NelHealthCoachBot(BillingBotMixin):
 
     async def _delete_proposal_cards(self, session: ProposalSession) -> None:
         """Delete prior proposal cards from admin chats so updated versions don't leave clutter."""
-        if self.application is None or not session.admin_messages:
-            session.admin_messages.clear()
-            return
-        bot = self.application.bot
-        for cid, mid in list(session.admin_messages.items()):
-            deleted = False
-            if hasattr(bot, "delete_message"):
-                try:
-                    await bot.delete_message(chat_id=cid, message_id=mid)
-                    deleted = True
-                except Exception as exc:
-                    logger.debug(
-                        "No se pudo borrar tarjeta %s (proposal=%s) en chat_id=%s: %s",
-                        mid,
-                        session.proposal_id,
-                        cid,
-                        exc,
-                    )
-            if not deleted:
-                try:
-                    await bot.edit_message_text(
-                        chat_id=cid,
-                        message_id=mid,
-                        text="<i>(Propuesta reemplazada por versión actualizada)</i>",
-                        parse_mode=ParseMode.HTML,
-                        reply_markup=None,
-                    )
-                except Exception:
-                    try:
-                        await bot.edit_message_reply_markup(
-                            chat_id=cid,
-                            message_id=mid,
-                            reply_markup=None,
-                        )
-                    except Exception:
-                        pass
-        session.admin_messages.clear()
+        await self._delete_or_collapse_message_map(
+            session.admin_messages,
+            fallback_text="<i>(Propuesta reemplazada por versión actualizada)</i>",
+        )
+
+    async def _delete_ig_interaction_cards(self, session: IgInteractionSession) -> None:
+        """Delete IG interaction cards from admin chats once dismissed or re-sent below."""
+        await self._delete_or_collapse_message_map(session.admin_messages)
 
     def _remove_scheduler_job(self, job_id: str) -> bool:
         """Remove all scheduler jobs matching `job_id` (handles unstarted APScheduler pending lists)."""
@@ -1450,10 +1590,8 @@ class NelHealthCoachBot(BillingBotMixin):
             old_sess = self.pending_proposals.get(pid)
             if old_sess is not None:
                 old_sess.status = "cancelled"
-                if reason_header and old_sess.admin_messages:
+                if old_sess.admin_messages:
                     await self._delete_proposal_cards(old_sess)
-                elif old_sess.admin_messages:
-                    await self._clear_session_reply_markups(old_sess)
             cancelled_count += 1
 
         if cancelled_count:
@@ -1886,25 +2024,28 @@ class NelHealthCoachBot(BillingBotMixin):
 
         if action == "edit":
             self.awaiting_dm_edit_by_chat.pop(chat_id, None)
+            await self._clear_prompt_messages(chat_id)
             self.awaiting_feedback_proposal_id = proposal_id
             self.awaiting_feedback_by_chat[chat_id] = proposal_id
-            await query.message.reply_text(
+            prompt_msg = await query.message.reply_text(
                 f"✏️ Escribe los cambios que deseas para <b>{html.escape(file_name)}</b> "
                 "(caption, horario, Meta Ads, palabra clave, mensaje DM, etc.).\n"
                 "Analizaré tu solicitud con criterio estratégico (y si insistes, aplicaré exactamente lo que indiques).",
                 parse_mode=ParseMode.HTML,
             )
+            self._remember_prompt_message(chat_id, prompt_msg)
             return
 
         if action == "edit_dm":
             self.awaiting_feedback_by_chat.pop(chat_id, None)
             if self.awaiting_feedback_proposal_id == proposal_id:
                 self.awaiting_feedback_proposal_id = None
+            await self._clear_prompt_messages(chat_id)
             self.awaiting_dm_edit_by_chat[chat_id] = proposal_id
             kw_now = session.proposal.keyword or "INFO"
             dm_now = session.proposal.dm_message or "(aún vacío)"
             link_now = session.proposal.target_link or "Ninguno"
-            await query.message.reply_text(
+            prompt_msg = await query.message.reply_text(
                 f"✉️ <b>Editar mensaje DM automático</b> para <b>{html.escape(file_name)}</b>\n\n"
                 f"🔑 <b>Palabra clave actual:</b> <code>{html.escape(kw_now)}</code>\n"
                 f"🔗 <b>Enlace actual:</b> {html.escape(link_now)}\n"
@@ -1914,6 +2055,7 @@ class NelHealthCoachBot(BillingBotMixin):
                 "<i>💡 Tip: Puedes usar <code>{username}</code> si quieres mencionar el @usuario. El agente aprenderá de tu edición para futuras pautas.</i>",
                 parse_mode=ParseMode.HTML,
             )
+            self._remember_prompt_message(chat_id, prompt_msg)
             return
 
         if action == "force_edit":
@@ -2019,6 +2161,7 @@ class NelHealthCoachBot(BillingBotMixin):
                 self.awaiting_feedback_proposal_id = None
             for k_cid in [k for k, v in self.awaiting_dm_edit_by_chat.items() if v == proposal_id]:
                 self.awaiting_dm_edit_by_chat.pop(k_cid, None)
+            await self._clear_prompt_messages(chat_id)
 
             try:
                 scheduled_dt = datetime.fromisoformat(session.proposal.scheduled_time)
@@ -2179,15 +2322,17 @@ class NelHealthCoachBot(BillingBotMixin):
             header=f"✏️ Editando pauta programada ({header_label or file_name})",
             ai_note=(
                 "La programación actual sigue activa hasta que apruebes esta edición; "
-                "al aprobarla se reemplazará automáticamente sin duplicados."
+                "al aprobarla se reemplazará automáticamente sin duplicados.\n"
+                "✍️ Escribe aquí tus cambios (fecha/hora, orden, Meta Ads, caption, hashtags, palabra clave, mensaje DM, TikTok) "
+                "o usa los botones de la tarjeta."
             ),
             reply_markup=self._build_session_keyboard(edit_session),
         )
-        await query.message.reply_text(
-            f"✏️ Escribe qué deseas cambiar de <b>{html.escape(header_label or file_name)}</b> "
-            "(por ejemplo: fecha/hora, orden, activar o quitar Meta Ads, presupuesto/días, caption, hashtags, palabra clave, mensaje DM, TikTok, etc.).\n"
-            "También puedes usar los botones de la tarjeta de arriba.",
-            parse_mode=ParseMode.HTML,
+        logger.info(
+            "Iniciada edición de pauta programada %s -> %s por %s.",
+            proposal_id,
+            edit_session.proposal_id,
+            actor,
         )
 
     async def _discard_pending_session(
@@ -2207,6 +2352,8 @@ class NelHealthCoachBot(BillingBotMixin):
             self.awaiting_feedback_by_chat.pop(k_cid, None)
         for k_cid in [k for k, v in self.awaiting_dm_edit_by_chat.items() if v == proposal_id]:
             self.awaiting_dm_edit_by_chat.pop(k_cid, None)
+        for cid in list(self._awaiting_prompt_messages.keys()):
+            await self._clear_prompt_messages(cid)
 
         if session.file_metadata.get("pending_drive_upload"):
             local_media_raw = str(session.file_metadata.get("local_media_path", "")).strip()
@@ -2228,18 +2375,21 @@ class NelHealthCoachBot(BillingBotMixin):
             proposal_id,
             self.settings.state_file_path,
         )
-        cancel_header = (
-            f"❌ Edición cancelada por {actor} ({session.existing_doc_header})"
-            if session.is_existing_guideline
-            else f"❌ Propuesta descartada por {actor}"
-        )
-        if session.admin_messages or fallback_query is not None:
-            await self._sync_proposal_cards(
-                session,
-                header=cancel_header,
-                reply_markup=None,
-                fallback_query=fallback_query,
-            )
+        if session.is_existing_guideline:
+            if session.admin_messages:
+                await self._delete_proposal_cards(session)
+            else:
+                await self._delete_query_message(fallback_query)
+        else:
+            compact_discard = f"🗑️ <i>Propuesta descartada por {html.escape(actor)}:</i> <code>{html.escape(file_name)}</code>"
+            if self.application is not None and session.admin_messages:
+                await self._delete_or_collapse_message_map(
+                    session.admin_messages,
+                    fallback_text=compact_discard,
+                )
+            elif fallback_query is not None:
+                if not await self._edit_query_or_send(fallback_query, text=compact_discard):
+                    await self._delete_query_message(fallback_query)
         logger.info("Propuesta %s (%s) descartada/cancelada por %s.", proposal_id, file_name, actor)
 
     async def _unschedule_session(
@@ -2631,6 +2781,7 @@ class NelHealthCoachBot(BillingBotMixin):
 
         pending_refine_id = self.awaiting_ig_refine_by_chat.pop(chat_id, None)
         if pending_refine_id:
+            await self._clear_prompt_messages(chat_id)
             ig_session = self.pending_ig_interactions.get(pending_refine_id)
             if ig_session is None or ig_session.status != "pending":
                 await message.reply_text(
@@ -2641,30 +2792,36 @@ class NelHealthCoachBot(BillingBotMixin):
             if not instruction:
                 await message.reply_text("⚠️ La instrucción está vacía. Intenta de nuevo.")
                 return
-            await message.reply_text("🤖 Refinando las opciones con tu indicación...")
-            refined: IgReplySuggestions = await asyncio.to_thread(
-                generate_ig_reply_suggestions,
-                interaction_type="DM" if ig_session.interaction_type == "DM" else "COMMENT",
-                sender_label=ig_session.sender_label,
-                message_text=ig_session.message_text,
-                post_context=ig_session.post_context,
-                previous_options=ig_session.suggested_replies,
-                admin_instruction=instruction,
-                api_key=self.settings.gemini_api_key,
-                model=self.settings.gemini_model,
-            )
-            ig_session.suggested_replies = list(refined.options)
-            ig_session.reasoning = refined.intent_summary
-            await self._sync_ig_interaction_cards(ig_session)
-            await message.reply_text(
-                "✅ Opciones actualizadas arriba según tu indicación. Pulsa el botón de la opción que prefieras o vuelve a refinar."
-            )
+            refining_msg = await message.reply_text("🤖 Refinando las opciones con tu indicación...")
+            try:
+                refined: IgReplySuggestions = await asyncio.to_thread(
+                    generate_ig_reply_suggestions,
+                    interaction_type="DM" if ig_session.interaction_type == "DM" else "COMMENT",
+                    sender_label=ig_session.sender_label,
+                    message_text=ig_session.message_text,
+                    post_context=ig_session.post_context,
+                    previous_options=ig_session.suggested_replies,
+                    admin_instruction=instruction,
+                    api_key=self.settings.gemini_api_key,
+                    model=self.settings.gemini_model,
+                )
+                ig_session.suggested_replies = list(refined.options)
+                ig_session.reasoning = refined.intent_summary
+            finally:
+                await self._safe_delete_message_obj(refining_msg)
+            await self._delete_ig_interaction_cards(ig_session)
+            if self.application is not None:
+                ig_session.admin_messages = await self._broadcast_admin_message(
+                    text=self._format_ig_interaction_html(ig_session),
+                    reply_markup=self._build_ig_interaction_keyboard(ig_session),
+                )
             return
 
         pending_ig_id = self.awaiting_ig_reply_by_chat.pop(chat_id, None)
         if pending_ig_id is None and self.awaiting_ig_reply_id:
             pending_ig_id = self.awaiting_ig_reply_id
         if pending_ig_id:
+            await self._clear_prompt_messages(chat_id)
             if self.awaiting_ig_reply_id == pending_ig_id:
                 self.awaiting_ig_reply_id = None
             ig_session = self.pending_ig_interactions.get(pending_ig_id)
@@ -2687,6 +2844,7 @@ class NelHealthCoachBot(BillingBotMixin):
 
         dm_edit_proposal_id = self.awaiting_dm_edit_by_chat.pop(chat_id, None)
         if dm_edit_proposal_id:
+            await self._clear_prompt_messages(chat_id)
             session = self.pending_proposals.get(dm_edit_proposal_id)
             if session is None or session.status != "pending":
                 await message.reply_text("ℹ️ Esa propuesta ya no está pendiente de edición.")
@@ -2738,6 +2896,7 @@ class NelHealthCoachBot(BillingBotMixin):
             )
             return
 
+        await self._clear_prompt_messages(chat_id)
         session = self.pending_proposals[proposal_id]
         if session.status != "pending":
             if self.awaiting_feedback_proposal_id == proposal_id:
@@ -3098,6 +3257,7 @@ class NelHealthCoachBot(BillingBotMixin):
                 f"🤖 <b>Auto-DM / Replies (IG):</b> {html.escape(dm_summary)}\n"
                 "🔒 <b>Drive:</b> Permiso público revocado y marcado como <code>PUBLISHED</code>."
             )
+            await self._delete_proposal_cards(session)
             logger.info("Flujo completo finalizado para '%s' (media_id=%s).", file_name, media_id)
 
         except Exception as exc:
@@ -3142,6 +3302,7 @@ class NelHealthCoachBot(BillingBotMixin):
         *,
         status_note: str = "",
         show_all: bool = False,
+        edit_query: Any | None = None,
     ) -> None:
         now = self._get_reference_now()
         year_str = now.strftime("%Y")
@@ -3322,9 +3483,19 @@ class NelHealthCoachBot(BillingBotMixin):
             refresh_cb = "pauta_refresh:list"
         footer_row.append(InlineKeyboardButton("🔄 Actualizar", callback_data=refresh_cb))
         keyboard_rows.append(footer_row)
+        rendered_html = "\n".join(lines)
+        markup = InlineKeyboardMarkup(keyboard_rows)
+        if edit_query is not None:
+            if await self._edit_query_or_send(
+                edit_query,
+                text=rendered_html,
+                reply_markup=markup,
+            ):
+                return
+            await self._delete_query_message(edit_query)
         await self._send_long_html_message(
-            "\n".join(lines),
-            reply_markup=InlineKeyboardMarkup(keyboard_rows),
+            rendered_html,
+            reply_markup=markup,
         )
 
     def _format_guideline_detail_html(self, key: str, item: UnpublishedGuidelineItem) -> str:
@@ -3396,7 +3567,7 @@ class NelHealthCoachBot(BillingBotMixin):
         actor = self._resolve_admin_actor_name(update)
         if action == "pauta_show_all":
             try:
-                await self._render_pautas_list_and_send(show_all=True)
+                await self._render_pautas_list_and_send(show_all=True, edit_query=query)
             except Exception as exc:
                 logger.exception("Error listando todas las pautas: %s", exc)
                 await self.notify_error(f"Error consultando pautas del Doc: {exc}")
@@ -3408,7 +3579,7 @@ class NelHealthCoachBot(BillingBotMixin):
                 or (target_id == "back" and getattr(self, "cached_pautas_show_all", False))
             )
             try:
-                await self._render_pautas_list_and_send(show_all=want_all)
+                await self._render_pautas_list_and_send(show_all=want_all, edit_query=query)
             except Exception as exc:
                 logger.exception("Error listando pautas sin publicar: %s", exc)
                 await self.notify_error(f"Error consultando pautas sin publicar: {exc}")
@@ -3441,10 +3612,17 @@ class NelHealthCoachBot(BillingBotMixin):
                         )
                     ]
                 )
-                await self._send_admin_message(
-                    text=self._format_guideline_detail_html(target_id, item),
-                    reply_markup=InlineKeyboardMarkup(rows),
-                )
+                detail_text = self._format_guideline_detail_html(target_id, item)
+                detail_markup = InlineKeyboardMarkup(rows)
+                if not await self._edit_query_or_send(
+                    query,
+                    text=detail_text,
+                    reply_markup=detail_markup,
+                ):
+                    await self._send_admin_message(
+                        text=detail_text,
+                        reply_markup=detail_markup,
+                    )
                 return
 
             if item.drive_file is not None:
@@ -3491,13 +3669,21 @@ class NelHealthCoachBot(BillingBotMixin):
                     ),
                 ]
             )
-            await self._send_admin_message(
-                text=self._format_guideline_detail_html(target_id, item),
-                reply_markup=InlineKeyboardMarkup(rows),
-            )
+            detail_text = self._format_guideline_detail_html(target_id, item)
+            detail_markup = InlineKeyboardMarkup(rows)
+            if not await self._edit_query_or_send(
+                query,
+                text=detail_text,
+                reply_markup=detail_markup,
+            ):
+                await self._send_admin_message(
+                    text=detail_text,
+                    reply_markup=detail_markup,
+                )
             return
 
         if action == "pauta_reopen":
+            await self._delete_query_message(query)
             fid = str(item.drive_file["id"]) if item.drive_file else ""
             fname = str(item.drive_file.get("name", "")) if item.drive_file else ""
             doc_header = await self._reopen_guideline_and_drive(
@@ -3553,11 +3739,16 @@ class NelHealthCoachBot(BillingBotMixin):
             self.awaiting_dm_edit_by_chat.pop(chat_id, None)
             self.awaiting_feedback_proposal_id = session.proposal_id
             self.awaiting_feedback_by_chat[chat_id] = session.proposal_id
+            await self._delete_query_message(query)
             file_name = str(item.drive_file.get("name", entry.header))
             note = (
-                "Esta pauta está actualmente en cola; al aprobar tus cambios se reemplazará la programación anterior sin duplicados."
+                "Esta pauta está actualmente en cola; al aprobar tus cambios se reemplazará la programación anterior sin duplicados.\n"
                 if item.has_active_job
-                else "Escribe cualquier cambio que necesites o usa los botones de la tarjeta."
+                else ""
+            ) + (
+                "✍️ Escribe qué deseas cambiar (por ejemplo: 'Muévelo para el viernes a las 19:00, "
+                "activa Meta Ads de $5/día por 4 días, actualiza el caption o cambia el mensaje DM') "
+                "o usa los botones de la tarjeta."
             )
             await self._send_session_card(
                 session,
@@ -3565,14 +3756,10 @@ class NelHealthCoachBot(BillingBotMixin):
                 ai_note=note,
                 reply_markup=self._build_session_keyboard(session),
             )
-            await self._send_admin_message(
-                f"✏️ Editando <b>{html.escape(entry.header)}</b> (<code>{html.escape(file_name)}</code>).\n\n"
-                "Escribe qué deseas cambiar (por ejemplo: <i>'Muévelo para el viernes a las 19:00, "
-                "activa Meta Ads de $5/día por 4 días, actualiza el caption o cambia el mensaje DM'</i>)."
-            )
             return
 
         if action == "pauta_unschedule":
+            await self._delete_query_message(query)
             if item.drive_file is None:
                 await self._send_admin_message(
                     f"⚠️ No hay archivo en Drive vinculado para <b>{html.escape(entry.header)}</b>."
@@ -3603,6 +3790,7 @@ class NelHealthCoachBot(BillingBotMixin):
             return
 
         if action == "pauta_schedule":
+            await self._delete_query_message(query)
             if item.drive_file is None:
                 await self._send_admin_message(
                     f"⚠️ No se puede programar <b>{html.escape(entry.header)}</b> porque no se encontró su archivo en Drive."
@@ -3640,7 +3828,6 @@ class NelHealthCoachBot(BillingBotMixin):
                 },
                 self.settings.state_file_path,
             )
-            await self._persist_scheduled_session(session)
             await self._record_dm_learning_if_changed(
                 session,
                 previous_dm=session.initial_dm_message,
@@ -3662,9 +3849,11 @@ class NelHealthCoachBot(BillingBotMixin):
                 ),
                 reply_markup=None if run_immediately else self._build_scheduled_keyboard(session.proposal_id),
             )
+            await self._persist_scheduled_session(session)
             return
 
         if action == "pauta_mark_pub":
+            await self._delete_query_message(query)
             await asyncio.to_thread(
                 mark_guideline_header_published,
                 entry.header,
@@ -3832,7 +4021,10 @@ class NelHealthCoachBot(BillingBotMixin):
                 ]
             ]
         )
-        await self._send_long_html_message("\n".join(lines), reply_markup=keyboard)
+        per_chat = await self._broadcast_long_html_message("\n".join(lines), reply_markup=keyboard)
+        for cid, mids in per_chat.items():
+            if mids:
+                await self._replace_ui_message_for_chat("overdue_alert", cid, mids[-1])
 
     def _find_sessions_for_guideline(
         self,
@@ -4769,14 +4961,17 @@ class NelHealthCoachBot(BillingBotMixin):
     ) -> None:
         if not self._is_authorized_admin(update):
             return
-        await update.effective_message.reply_text("🔍 Escaneando carpeta del mes actual en Drive...")
-        if self.scan_callback is not None:
-            try:
-                await self.scan_callback(manual=True)
-            except TypeError:
-                await self.scan_callback()
-        else:
-            logger.warning("cmd_check invocado sin scan_callback configurado.")
+        status_msg = await update.effective_message.reply_text("🔍 Escaneando carpeta del mes actual en Drive...")
+        try:
+            if self.scan_callback is not None:
+                try:
+                    await self.scan_callback(manual=True)
+                except TypeError:
+                    await self.scan_callback()
+            else:
+                logger.warning("cmd_check invocado sin scan_callback configurado.")
+        finally:
+            await self._safe_delete_message_obj(status_msg)
 
     async def cmd_recursos(
         self,
@@ -4785,7 +4980,7 @@ class NelHealthCoachBot(BillingBotMixin):
     ) -> None:
         if not self._is_authorized_admin(update):
             return
-        await update.effective_message.reply_text(
+        status_msg = await update.effective_message.reply_text(
             f"📚 Escaneando carpeta <code>{html.escape(self.settings.drive_resources_folder_name)}</code> en Drive...",
             parse_mode=ParseMode.HTML,
         )
@@ -4828,6 +5023,8 @@ class NelHealthCoachBot(BillingBotMixin):
         except Exception as exc:
             logger.exception("Error ejecutando /recursos: %s", exc)
             await self.notify_error(f"Error consultando Guías PDF y recursos: {exc}")
+        finally:
+            await self._safe_delete_message_obj(status_msg)
 
     async def _collect_daily_summary_snapshot(self) -> dict[str, Any]:
         """Gather actionable pending items (overdue/unscheduled Pautas, proposals, IG replies, tokens)."""
@@ -5154,13 +5351,16 @@ class NelHealthCoachBot(BillingBotMixin):
                 include_token_alerts=is_tech,
             )
             try:
-                await self.application.bot.send_message(
+                msg = await self.application.bot.send_message(
                     chat_id=chat_id,
                     text=text,
                     reply_markup=markup,
                     parse_mode=ParseMode.HTML,
                     disable_web_page_preview=True,
                 )
+                msg_id = getattr(msg, "message_id", None)
+                if isinstance(msg_id, int):
+                    await self._replace_ui_message_for_chat("daily_summary", chat_id, msg_id)
                 sent_any = True
             except Exception as exc:
                 logger.warning("No se pudo enviar resumen diario a chat_id=%s: %s", chat_id, exc)
@@ -5300,7 +5500,7 @@ class NelHealthCoachBot(BillingBotMixin):
     ) -> None:
         if not self._is_authorized_admin(update):
             return
-        await update.effective_message.reply_text("📋 Preparando resumen de pendientes...")
+        status_msg = await update.effective_message.reply_text("📋 Preparando resumen de pendientes...")
         try:
             eff_chat = getattr(update, "effective_chat", None)
             eff_chat_id = getattr(eff_chat, "id", None)
@@ -5313,6 +5513,8 @@ class NelHealthCoachBot(BillingBotMixin):
         except Exception as exc:
             logger.exception("Error ejecutando /resumen: %s", exc)
             await self.notify_error(f"Error generando el resumen de pendientes: {exc}")
+        finally:
+            await self._safe_delete_message_obj(status_msg)
 
     async def cmd_pautas(
         self,
@@ -5321,7 +5523,7 @@ class NelHealthCoachBot(BillingBotMixin):
     ) -> None:
         if not self._is_authorized_admin(update):
             return
-        await update.effective_message.reply_text(
+        status_msg = await update.effective_message.reply_text(
             "📋 Revisando el documento de Pautas, Drive e Instagram para listar pautas sin publicar..."
         )
         try:
@@ -5329,6 +5531,8 @@ class NelHealthCoachBot(BillingBotMixin):
         except Exception as exc:
             logger.exception("Error ejecutando /pautas: %s", exc)
             await self.notify_error(f"Error al listar pautas sin publicar: {exc}")
+        finally:
+            await self._safe_delete_message_obj(status_msg)
 
     async def cmd_tendencias(
         self,
@@ -5478,7 +5682,7 @@ class NelHealthCoachBot(BillingBotMixin):
             )
             return
 
-        await update.effective_message.reply_text(
+        status_msg = await update.effective_message.reply_text(
             f"📝 Generando guion para: <b>{html.escape(topic)}</b>...",
             parse_mode=ParseMode.HTML,
         )
@@ -5487,6 +5691,8 @@ class NelHealthCoachBot(BillingBotMixin):
         except Exception as exc:
             logger.exception("Error ejecutando /guion: %s", exc)
             await self.notify_error(f"Error generando guion: {exc}")
+        finally:
+            await self._safe_delete_message_obj(status_msg)
 
     async def cmd_metricas(
         self,
@@ -5511,7 +5717,7 @@ class NelHealthCoachBot(BillingBotMixin):
             )
             return
 
-        await update.effective_message.reply_text(
+        status_msg = await update.effective_message.reply_text(
             f"📊 Recopilando métricas de Instagram, Meta Ads y TikTok para <b>{html.escape(period_label)}</b>...",
             parse_mode=ParseMode.HTML,
         )
@@ -5520,6 +5726,8 @@ class NelHealthCoachBot(BillingBotMixin):
         except Exception as exc:
             logger.exception("Error ejecutando /metricas: %s", exc)
             await self.notify_error(f"Error generando informe semanal de métricas: {exc}")
+        finally:
+            await self._safe_delete_message_obj(status_msg)
 
     def _resolve_capture_target_week(
         self,
@@ -6388,7 +6596,7 @@ class NelHealthCoachBot(BillingBotMixin):
         if not self._is_authorized_admin(update):
             return
 
-        await update.effective_message.reply_text(
+        status_msg = await update.effective_message.reply_text(
             "📩 Revisando mensajes directos y solicitudes de mensajes en Instagram (últimos 30 días)..."
         )
         try:
@@ -6400,6 +6608,8 @@ class NelHealthCoachBot(BillingBotMixin):
             logger.exception("Error ejecutando /mensajes: %s", exc)
             await self.notify_error(f"Error consultando mensajes de Instagram: {exc}")
             return
+        finally:
+            await self._safe_delete_message_obj(status_msg)
 
         if error_msg:
             await update.effective_message.reply_text(
@@ -6468,22 +6678,14 @@ class NelHealthCoachBot(BillingBotMixin):
             ]
         )
         if session.status == "replied":
-            lines.extend(
-                [
-                    "",
-                    f"✅ <b>Respondido por {html.escape(session.handled_by or 'Admin')}:</b>",
-                    f"<i>{html.escape(session.sent_reply_text)}</i>",
-                ]
+            kind_word = "Comentario" if session.interaction_type == "COMMENT" else "DM"
+            return (
+                f"✅ <b>{kind_word} en IG respondido por {html.escape(session.handled_by or 'Admin')}</b> "
+                f"(<code>{html.escape(session.sender_label)}</code>)\n"
+                f"💬 <i>{html.escape(session.sent_reply_text)}</i>"
             )
-            return "\n".join(lines)
         if session.status == "ignored":
-            lines.extend(
-                [
-                    "",
-                    f"🚫 <i>Marcado como ignorado por {html.escape(session.handled_by or 'Admin')}.</i>",
-                ]
-            )
-            return "\n".join(lines)
+            return f"🚫 <i>Ignorado por {html.escape(session.handled_by or 'Admin')}</i> (<code>{html.escape(session.sender_label)}</code>)"
 
         lines.append("\n🤖 <b>Opciones sugeridas:</b>")
         for idx, opt in enumerate(session.suggested_replies, start=1):
@@ -6530,15 +6732,16 @@ class NelHealthCoachBot(BillingBotMixin):
         )
         return InlineKeyboardMarkup(rows)
 
-    async def _sync_ig_interaction_cards(self, session: IgInteractionSession) -> None:
-        if self.application is None:
-            return
+    async def _sync_ig_interaction_cards(self, session: IgInteractionSession) -> bool:
+        if self.application is None or not session.admin_messages:
+            return False
         text = self._format_ig_interaction_html(session)
         markup = (
             self._build_ig_interaction_keyboard(session)
             if session.status == "pending"
             else None
         )
+        edited_any = False
         for chat_id, msg_id in session.admin_messages.items():
             try:
                 await self.application.bot.edit_message_text(
@@ -6549,6 +6752,7 @@ class NelHealthCoachBot(BillingBotMixin):
                     reply_markup=markup,
                     disable_web_page_preview=True,
                 )
+                edited_any = True
             except Exception as exc:
                 logger.warning(
                     "No se pudo actualizar tarjeta IG (%s) en chat_id=%s: %s",
@@ -6556,6 +6760,7 @@ class NelHealthCoachBot(BillingBotMixin):
                     chat_id,
                     exc,
                 )
+        return edited_any
 
     async def handle_incoming_ig_interaction(
         self,
@@ -6695,8 +6900,8 @@ class NelHealthCoachBot(BillingBotMixin):
         session.status = "replied"
         session.handled_by = actor_name
         session.sent_reply_text = reply_text
-        await self._sync_ig_interaction_cards(session)
-        if reply_message is not None:
+        edited = await self._sync_ig_interaction_cards(session)
+        if reply_message is not None and not edited:
             await reply_message.reply_text(
                 f"✅ Respuesta enviada en Instagram por {actor_name}."
             )
@@ -6709,7 +6914,13 @@ class NelHealthCoachBot(BillingBotMixin):
         target_id: str,
     ) -> None:
         actor = self._resolve_admin_actor_name(update)
+        chat_id = (
+            update.effective_chat.id
+            if update.effective_chat
+            else self.settings.telegram_admin_chat_id
+        )
         if action == "ig_reply_send":
+            await self._clear_prompt_messages(chat_id)
             if ":" not in target_id:
                 return
             interaction_id, idx_raw = target_id.split(":", 1)
@@ -6742,18 +6953,15 @@ class NelHealthCoachBot(BillingBotMixin):
             return
 
         if action == "ig_reply_refine":
-            chat_id = (
-                update.effective_chat.id
-                if update.effective_chat
-                else self.settings.telegram_admin_chat_id
-            )
             self.awaiting_ig_reply_by_chat.pop(chat_id, None)
+            await self._clear_prompt_messages(chat_id)
             self.awaiting_ig_refine_by_chat[chat_id] = target_id
-            await query.message.reply_text(
+            prompt_msg = await query.message.reply_text(
                 f"✏️ Escribe cómo quieres ajustar las opciones para <b>{html.escape(session.sender_label)}</b> "
                 "(por ejemplo: <i>'toma la opción 2, hazla más corta y menciona que atendemos de lunes a viernes'</i>):",
                 parse_mode=ParseMode.HTML,
             )
+            self._remember_prompt_message(chat_id, prompt_msg)
             return
 
         if action == "ig_reply_regen":
@@ -6774,22 +6982,20 @@ class NelHealthCoachBot(BillingBotMixin):
             return
 
         if action == "ig_reply_custom":
-            chat_id = (
-                update.effective_chat.id
-                if update.effective_chat
-                else self.settings.telegram_admin_chat_id
-            )
             self.awaiting_ig_refine_by_chat.pop(chat_id, None)
+            await self._clear_prompt_messages(chat_id)
             self.awaiting_ig_reply_id = target_id
             self.awaiting_ig_reply_by_chat[chat_id] = target_id
-            await query.message.reply_text(
+            prompt_msg = await query.message.reply_text(
                 f"✍️ Escribe ahora tu respuesta manual exacta para <b>{html.escape(session.sender_label)}</b> "
                 "(el próximo mensaje que envíes se publicará directamente en Instagram):",
                 parse_mode=ParseMode.HTML,
             )
+            self._remember_prompt_message(chat_id, prompt_msg)
             return
 
         if action == "ig_reply_ignore":
+            await self._clear_prompt_messages(chat_id)
             await asyncio.to_thread(
                 mark_comment_processed,
                 session.event_id,
@@ -6807,7 +7013,10 @@ class NelHealthCoachBot(BillingBotMixin):
                 self.awaiting_ig_reply_by_chat.pop(k_cid, None)
             for k_cid in [k for k, v in self.awaiting_ig_refine_by_chat.items() if v == target_id]:
                 self.awaiting_ig_refine_by_chat.pop(k_cid, None)
-            await self._sync_ig_interaction_cards(session)
+            if session.admin_messages:
+                await self._delete_ig_interaction_cards(session)
+            else:
+                await self._delete_query_message(query)
 
     async def _poll_instagram_dms_detailed(
         self,
@@ -7128,13 +7337,17 @@ class NelHealthCoachBot(BillingBotMixin):
             return
 
         target_id = chat.id if chat is not None else None
-        await update.effective_message.reply_text("🔐 Verificando estado de META_ACCESS_TOKEN y Google Drive OAuth...")
+        status_msg = await update.effective_message.reply_text(
+            "🔐 Verificando estado de META_ACCESS_TOKEN y Google Drive OAuth..."
+        )
         try:
             await self.check_meta_token_health(notify_always=True, target_chat_id=target_id)
             await self.check_google_oauth_health(notify_always=True, target_chat_id=target_id)
         except Exception as exc:
             logger.exception("Error ejecutando /token: %s", exc)
             await self.notify_error(f"Error consultando estado de credenciales: {exc}")
+        finally:
+            await self._safe_delete_message_obj(status_msg)
 
     async def cmd_cancelar(
         self,

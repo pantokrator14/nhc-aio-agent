@@ -437,6 +437,7 @@ def _empty_state() -> dict[str, Any]:
         "admin_profiles": {},
         "invoices": {},
         "monthly_reports": {},
+        "ui_messages": {},
     }
 
 
@@ -516,6 +517,11 @@ def _normalize_state_shape(data: Any) -> dict[str, Any]:
         "monthly_reports": (
             data["monthly_reports"]
             if isinstance(data.get("monthly_reports"), dict)
+            else {}
+        ),
+        "ui_messages": (
+            data["ui_messages"]
+            if isinstance(data.get("ui_messages"), dict)
             else {}
         ),
     }
@@ -893,6 +899,49 @@ def load_scheduled_sessions(
         for k, v in raw.items()
         if isinstance(v, dict)
     }
+
+
+def get_ui_message_ids(
+    kind: str,
+    state_path: Path | str | None = None,
+) -> dict[int, int]:
+    """Return persisted `{chat_id: message_id}` map for ephemeral Telegram UI messages."""
+    state = load_state(state_path)
+    raw_bucket = state.get("ui_messages", {}).get(str(kind), {})
+    if not isinstance(raw_bucket, dict):
+        return {}
+    result: dict[int, int] = {}
+    for cid_raw, mid_raw in raw_bucket.items():
+        try:
+            result[int(cid_raw)] = int(mid_raw)
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def set_ui_message_id(
+    kind: str,
+    chat_id: int,
+    message_id: int | None,
+    state_path: Path | str | None = None,
+) -> None:
+    """Persist or clear the latest Telegram `message_id` for a chat and UI `kind`."""
+    path = _get_state_path(state_path)
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            state = _empty_state()
+        ui_messages = state.setdefault("ui_messages", {})
+        bucket = ui_messages.get(str(kind))
+        if not isinstance(bucket, dict):
+            bucket = {}
+            ui_messages[str(kind)] = bucket
+        if message_id is None:
+            bucket.pop(str(chat_id), None)
+        else:
+            bucket[str(chat_id)] = int(message_id)
+        _save_state_unlocked(state, path)
 
 
 def get_performance_memory(state_path: Path | str | None = None) -> dict[str, Any]:

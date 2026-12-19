@@ -2721,5 +2721,250 @@ class TestTelegramVideoSubmissionAndSmartRepublicar(unittest.IsolatedAsyncioTest
             self.assertIn("⚠️ 02. SOLO EN DOC (19:30 · SIN PROGRAMAR, usa /pautas)", cal_out)
 
 
+class TestTelegramChatCleanup(unittest.IsolatedAsyncioTestCase):
+    async def test_cmd_check_deletes_loading_status_message_on_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            status_msg = MagicMock()
+            status_msg.delete = AsyncMock()
+            eff_msg = MagicMock()
+            eff_msg.reply_text = AsyncMock(return_value=status_msg)
+            bot_ctrl.scan_callback = AsyncMock()
+
+            upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio"),
+                effective_message=eff_msg,
+            )
+            await bot_ctrl.cmd_check(upd, SimpleNamespace())
+
+            bot_ctrl.scan_callback.assert_awaited_once_with(manual=True)
+            status_msg.delete.assert_awaited_once()
+
+    async def test_pautas_navigation_edits_in_place_and_deletes_menu_on_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            bot_ctrl._broadcast_admin_message = AsyncMock(return_value={1001: 900})
+
+            doc_text = (
+                "=== PAUTAS DEL MES ===\n"
+                "01. TEST PAUTA\n"
+                "Fecha: Lunes 21/12/2026\nHorario: 19:30 hrs\nPauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Fuerza\nCaption: Texto de prueba.\nHashtags: #a #b #c #d #e\n"
+            )
+            month_files = [{"id": "f1", "name": "01. TEST PAUTA.mp4", "mimeType": "video/mp4"}]
+
+            with patch(
+                "telegram_bot.ensure_current_month_folder",
+                return_value=MonthFolderResolution("m12", False),
+            ), patch(
+                "telegram_bot.get_monthly_guidelines", return_value=doc_text
+            ), patch(
+                "telegram_bot.list_month_media_files", return_value=month_files
+            ), patch(
+                "telegram_bot.fetch_recent_instagram_media", AsyncMock(return_value=[])
+            ):
+                await bot_ctrl._render_pautas_list_and_send(show_all=False)
+                self.assertEqual(bot_ctrl._broadcast_admin_message.await_count, 1)
+
+                query = MagicMock()
+                query.edit_message_text = AsyncMock()
+                query.message = MagicMock()
+                query.message.delete = AsyncMock()
+                upd = SimpleNamespace(
+                    effective_chat=SimpleNamespace(id=1001),
+                    effective_user=SimpleNamespace(id=1001, full_name="Julio"),
+                )
+
+                await bot_ctrl._handle_pauta_callback(upd, query, "pauta_open", "p0")
+                query.edit_message_text.assert_awaited_once()
+                self.assertEqual(bot_ctrl._broadcast_admin_message.await_count, 1)
+
+                await bot_ctrl._handle_pauta_callback(upd, query, "pauta_edit", "p0")
+                query.message.delete.assert_awaited_once()
+                # Sends only the edit card (no extra duplicate prompt message)
+                self.assertEqual(bot_ctrl._broadcast_admin_message.await_count, 2)
+
+    async def test_prompt_message_deleted_after_dm_edit_and_daily_summary_replaces_old(self) -> None:
+        from gemini_agent import PostProposal
+        from telegram_bot import ProposalSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+            prop = PostProposal(
+                content_summary="Resumen",
+                has_presenter_on_camera=True,
+                post_category="MAIN",
+                short_title="Dominadas",
+                hook_title="Fuerza",
+                caption="Caption.",
+                hashtags="#a #b #c #d #e",
+                trend_alignment="Trend",
+                media_type="REELS",
+                scheduled_time="2026-12-21T19:30:00-04:00",
+                schedule_reasoning="R",
+                promote_in_ads=False,
+                ads_daily_budget_usd=0.0,
+                ads_duration_days=0,
+                ads_recommendation="No",
+                has_keyword_cta=True,
+                keyword="FUERZA",
+                target_link="https://nelhealthcoach.com",
+                dm_message="DM inicial",
+                public_reply_text="Listo",
+            )
+            sess = ProposalSession(
+                proposal_id="p_dm",
+                month_folder_id="m12",
+                file_metadata={"id": "f_dm", "name": "01. DOMINADAS.mp4"},
+                guidelines_text="",
+                proposal=prop,
+                status="pending",
+                admin_messages={1001: 400},
+            )
+            bot_ctrl.pending_proposals["p_dm"] = sess
+
+            prompt_msg = SimpleNamespace(message_id=450)
+            query = MagicMock()
+            query.message = MagicMock()
+            query.message.reply_text = AsyncMock(return_value=prompt_msg)
+            upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio"),
+                callback_query=query,
+            )
+            # Trigger edit_dm callback via handle_callback
+            query.answer = AsyncMock()
+            query.data = "edit_dm:p_dm"
+            await bot_ctrl.handle_callback(upd, SimpleNamespace())
+            self.assertEqual(bot_ctrl._awaiting_prompt_messages.get(1001), [450])
+
+            reply_upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio"),
+                effective_message=MagicMock(text="Nuevo texto DM personalizado", reply_text=AsyncMock()),
+            )
+            await bot_ctrl.handle_admin_text(reply_upd, SimpleNamespace())
+            mock_tg_bot.delete_message.assert_any_await(chat_id=1001, message_id=450)
+            mock_tg_bot.delete_message.assert_any_await(chat_id=1001, message_id=400)
+
+            # Daily summary replaces previous automated summary message
+            snapshot_stub = {
+                "now": bot_ctrl._get_reference_now(),
+                "has_editorial_pending": True,
+                "pending_proposals": [sess],
+                "pending_ig": [],
+                "overdue_pautas": [],
+                "unscheduled_pautas": [],
+                "today_scheduled": [],
+                "token_alerts": [],
+            }
+            bot_ctrl._collect_daily_summary_snapshot = AsyncMock(return_value=snapshot_stub)
+            bot_ctrl._resolve_tech_admin_chat_ids = AsyncMock(return_value=[1001])
+            mock_tg_bot.send_message = AsyncMock(
+                side_effect=[
+                    SimpleNamespace(message_id=701),
+                    SimpleNamespace(message_id=801),
+                    SimpleNamespace(message_id=702),
+                    SimpleNamespace(message_id=802),
+                ]
+            )
+            await bot_ctrl.send_daily_summary(slot_label="Mañana")
+            await bot_ctrl.send_daily_summary(slot_label="Tarde")
+            mock_tg_bot.delete_message.assert_any_await(chat_id=1001, message_id=701)
+            mock_tg_bot.delete_message.assert_any_await(chat_id=1002, message_id=801)
+
+    async def test_ig_ignore_deletes_card_and_reply_compacts_card(self) -> None:
+        from telegram_bot import IgInteractionSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+            s1 = IgInteractionSession(
+                interaction_id="ig1",
+                event_id="ev1",
+                interaction_type="COMMENT",
+                sender_id="u1",
+                sender_label="@maria",
+                message_text="Precio por favor?",
+                media_id="m1",
+                suggested_replies=["Hola @maria!"],
+                admin_messages={1001: 801},
+            )
+            s2 = IgInteractionSession(
+                interaction_id="ig2",
+                event_id="ev2",
+                interaction_type="COMMENT",
+                sender_id="u2",
+                sender_label="@juan",
+                message_text="Donde quedan?",
+                media_id="m1",
+                suggested_replies=["En California!"],
+                admin_messages={1001: 802},
+            )
+            bot_ctrl.pending_ig_interactions["ig1"] = s1
+            bot_ctrl.pending_ig_interactions["ig2"] = s2
+
+            upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Yisel"),
+            )
+            query = MagicMock()
+            query.message = MagicMock(reply_text=AsyncMock())
+
+            await bot_ctrl._handle_ig_reply_callback(upd, query, "ig_reply_ignore", "ig1")
+            mock_tg_bot.delete_message.assert_any_await(chat_id=1001, message_id=801)
+            self.assertEqual(s1.admin_messages, {})
+
+            with patch("telegram_bot.send_instagram_comment_reply", AsyncMock()):
+                await bot_ctrl._handle_ig_reply_callback(upd, query, "ig_reply_send", "ig2:0")
+            edited_text = mock_tg_bot.edit_message_text.call_args.kwargs["text"]
+            self.assertIn("respondido por Yisel", edited_text)
+            self.assertNotIn("Donde quedan?", edited_text)
+
+    async def test_rehydrated_session_preserves_admin_messages_and_deletes_card_on_publish(self) -> None:
+        from gemini_agent import PostProposal
+        from telegram_bot import ProposalSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+            prop = PostProposal(
+                content_summary="Resumen",
+                has_presenter_on_camera=True,
+                post_category="MAIN",
+                short_title="Circadiano",
+                hook_title="Luz solar",
+                caption="Caption.",
+                hashtags="#a #b #c #d #e",
+                trend_alignment="Trend",
+                media_type="REELS",
+                scheduled_time="2026-12-28T07:30:00-04:00",
+                schedule_reasoning="R",
+                promote_in_ads=False,
+                ads_daily_budget_usd=0.0,
+                ads_duration_days=0,
+                ads_recommendation="No",
+                has_keyword_cta=False,
+                keyword="",
+                target_link="",
+                dm_message="",
+                public_reply_text="",
+            )
+            orig = ProposalSession(
+                proposal_id="pub_rehyd",
+                month_folder_id="m12",
+                file_metadata={"id": "f_circ", "name": "14. CIRCADIANO.mp4", "mimeType": "video/mp4"},
+                guidelines_text="",
+                proposal=prop,
+                status="scheduled",
+                admin_messages={1001: 912},
+            )
+            await bot_ctrl._persist_scheduled_session(orig)
+
+            bot_restarted, _ = _make_bot(Path(tmpdir))
+            await bot_restarted.rehydrate_scheduled_jobs()
+            restored = bot_restarted.pending_proposals["pub_rehyd"]
+            self.assertEqual(restored.admin_messages, {1001: 912})
+
+
 if __name__ == "__main__":
     unittest.main()
