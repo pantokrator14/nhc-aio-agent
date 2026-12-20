@@ -431,6 +431,14 @@ def _build_approval_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
+def _clip_summary(text: str, max_len: int = 120) -> str:
+    """Shorten single-paragraph reasoning/summaries cleanly without breaking HTML escaping."""
+    cleaned = " ".join(str(text or "").split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 1].rstrip(" ,.;:") + "…"
+
+
 def _format_proposal_html(
     session: ProposalSession,
     header: str = "📸 Nueva propuesta de pauta (archivo nuevo)",
@@ -453,21 +461,21 @@ def _format_proposal_html(
     else:
         category_label = "Pro Tip (Mar/Jue/Sáb)" if p.post_category == "PRO_TIP" else "Principal (Lun/Mié/Vie)"
     short_title = html.escape(p.short_title) if p.short_title else "N/A"
-    content_summary = html.escape(p.content_summary) if p.content_summary else "N/A"
+    content_summary = html.escape(_clip_summary(p.content_summary, 180)) if p.content_summary else "N/A"
     scheduled_time = html.escape(p.scheduled_time)
-    schedule_reasoning = html.escape(p.schedule_reasoning) if p.schedule_reasoning else ""
-    trend_alignment = html.escape(p.trend_alignment) if p.trend_alignment else ""
+    schedule_reasoning = html.escape(_clip_summary(p.schedule_reasoning, 115)) if p.schedule_reasoning else ""
+    trend_alignment = html.escape(_clip_summary(p.trend_alignment, 115)) if p.trend_alignment else ""
 
     if p.promote_in_ads:
         total_usd = round(p.ads_daily_budget_usd * p.ads_duration_days, 2)
         ads_badge = (
             f"✅ SÍ promocionar (${p.ads_daily_budget_usd:.2f}/día × "
-            f"{p.ads_duration_days} días = ${total_usd:.2f} USD | "
-            f"Público: '{saved_audience_name}' + tarjeta de la cuenta)"
+            f"{p.ads_duration_days} días = ${total_usd:.2f} USD | '{saved_audience_name}')"
         )
+        ads_detail = html.escape(_clip_summary(p.ads_recommendation, 120)) if p.ads_recommendation else ""
     else:
-        ads_badge = "⚪ Orgánico (no promocionar)"
-    ads_detail = html.escape(p.ads_recommendation) if p.ads_recommendation else ""
+        ads_badge = "⚪ Orgánico"
+        ads_detail = ""
 
     cta_lines: list[str] = []
     if p.has_keyword_cta:
@@ -478,7 +486,12 @@ def _format_proposal_html(
         if p.public_reply_text:
             cta_lines.append(f"💬 <b>Respuesta pública:</b> {html.escape(p.public_reply_text)}")
         if p.dm_message:
-            cta_lines.append(f"✉️ <b>Mensaje DM automático:</b>\n<i>{html.escape(p.dm_message)}</i>")
+            dm_preview = (
+                p.dm_message[:320].rstrip() + "…"
+                if len(p.dm_message) > 320
+                else p.dm_message
+            )
+            cta_lines.append(f"✉️ <b>Mensaje DM automático:</b>\n<i>{html.escape(dm_preview)}</i>")
     cta_block = ("\n".join(cta_lines) + "\n") if cta_lines else ""
 
     caption = html.escape(p.caption)
@@ -601,6 +614,7 @@ class NelHealthCoachBot(BillingBotMixin):
         self.capture_batch_delay_seconds: float = 2.5
         self._known_admin_profiles: dict[int, dict[str, str]] = {}
         self._awaiting_prompt_messages: dict[int, list[int]] = {}
+        self._awaiting_invoice_card_by_chat: dict[int, int] = {}
 
     def _serialize_session(self, session: ProposalSession) -> dict[str, Any]:
         return {
@@ -695,18 +709,21 @@ class NelHealthCoachBot(BillingBotMixin):
             logger.info("Se rehidrataron %d publicaciones programadas desde state.json.", restored_count)
 
         for missed in missed_sessions:
+            if missed.admin_messages:
+                await self._delete_proposal_cards(missed)
             file_name = str(missed.file_metadata.get("name", missed.proposal.short_title))
-            await self._send_admin_message(
+            missed.admin_messages = await self._broadcast_admin_message(
                 text=self._format_session_html(
                     missed,
-                    header=f"⏰ Publicación pendiente tras reinicio ({file_name})",
+                    header=f"⏰ Pendiente tras reinicio ({file_name})",
                     ai_note=(
-                        "Su horario programado pasó mientras el agente estaba apagado. "
-                        "Elige si deseas publicarla ahora, reprogramar su fecha/hora o cancelarla."
+                        "Su hora programada pasó mientras el agente estaba reiniciándose. "
+                        "Elige publicar ahora, reprogramar o cancelar."
                     ),
                 ),
                 reply_markup=self._build_session_keyboard(missed),
             )
+            await self._persist_scheduled_session(missed)
 
     def _format_session_html(
         self,
@@ -815,17 +832,16 @@ class NelHealthCoachBot(BillingBotMixin):
                 else ""
             )
             msg_lines = [
-                f"📚 <b>Nuevo archivo subido a <code>{html.escape(result.folder_name)}</code></b>\n",
-                f"📄 <b>Archivo:</b> <code>{html.escape(fname)}</code>",
+                f"📚 <b>Nuevo archivo subido a <code>{html.escape(result.folder_name)}</code>:</b> <code>{html.escape(fname)}</code>",
             ]
-            if url:
-                msg_lines.append(f"🔗 <b>Enlace para DMs (lectura/descarga):</b> {html.escape(url)}")
             if summary:
-                msg_lines.append(f"📝 <b>Resumen:</b> {html.escape(summary)}")
+                msg_lines.append(f"📝 {html.escape(_clip_summary(summary, 180))}")
             if suggested:
-                msg_lines.append(f"💡 <b>Uso sugerido en DMs:</b> {html.escape(suggested)}")
-            if folder_url:
-                msg_lines.append(f"\n📂 <a href=\"{folder_url}\">Abrir carpeta {html.escape(result.folder_name)}</a>")
+                msg_lines.append(f"💡 <i>{html.escape(_clip_summary(suggested, 140))}</i>")
+            if url:
+                msg_lines.append(f'🔗 <a href="{html.escape(url)}">Abrir archivo</a>' + (f' | 📂 <a href="{folder_url}">Carpeta</a>' if folder_url else ""))
+            elif folder_url:
+                msg_lines.append(f'📂 <a href="{folder_url}">Abrir carpeta</a>')
             await self.notify_info("\n".join(msg_lines))
 
         return result
@@ -1364,6 +1380,31 @@ class NelHealthCoachBot(BillingBotMixin):
                     file_ids.add(fid)
         return file_ids
 
+    async def _answer_query(
+        self,
+        query: Any,
+        text: str | None = None,
+        *,
+        show_alert: bool = False,
+    ) -> None:
+        if query is None:
+            return
+        answer_fn = getattr(query, "answer", None)
+        if not callable(answer_fn):
+            return
+        try:
+            kwargs: dict[str, Any] = {}
+            if text is not None:
+                kwargs["text"] = text[:200]
+                kwargs["show_alert"] = show_alert
+            res = answer_fn(**kwargs)
+            if inspect.isawaitable(res):
+                await res
+        except TelegramError as exc:
+            logger.debug("No se pudo responder callback_query (posiblemente expiró): %s", exc)
+        except Exception:
+            pass
+
     async def _safe_delete_message(self, chat_id: int, message_id: int) -> bool:
         if self.application is None or not message_id:
             return False
@@ -1891,20 +1932,19 @@ class NelHealthCoachBot(BillingBotMixin):
         query = update.callback_query
         if query is None or not query.data:
             return
-        try:
-            await query.answer()
-        except TelegramError as exc:
-            logger.debug("No se pudo responder callback_query (posiblemente expiró): %s", exc)
 
         if ":" not in query.data:
+            await self._answer_query(query)
             return
         action, target_id = query.data.split(":", 1)
 
         if action == "trends" and target_id == "refresh":
+            await self._answer_query(query)
             await self._run_trends_analysis(reply_target=query.message, force_refresh=True)
             return
 
         if action == "script_idea":
+            await self._answer_query(query)
             await self._handle_script_from_idea(query.message, target_id)
             return
 
@@ -1932,31 +1972,31 @@ class NelHealthCoachBot(BillingBotMixin):
             await self._handle_pauta_callback(update, query, action, target_id)
             return
 
-        if action == "edit_scheduled":
-            await self._handle_edit_scheduled_callback(update, query, target_id)
-            return
-
-        if action == "unschedule":
-            await self._handle_unschedule_callback(update, query, target_id)
-            return
-
-        if action == "cancel_all":
-            await self._handle_cancel_all_callback(update, query, target_id)
-            return
-
-        if action == "reopen_pub":
-            await self._handle_republish_callback(update, query, target_id)
-            return
-
-        if action == "reopen_show_all":
-            await self._render_republicar_list(query.message, show_all_published=True)
-            return
-
-        if action == "summary_open":
-            await self._handle_summary_callback(update, query, target_id)
+        if action in {
+            "edit_scheduled",
+            "unschedule",
+            "cancel_all",
+            "reopen_pub",
+            "reopen_show_all",
+            "summary_open",
+        }:
+            await self._answer_query(query)
+            if action == "edit_scheduled":
+                await self._handle_edit_scheduled_callback(update, query, target_id)
+            elif action == "unschedule":
+                await self._handle_unschedule_callback(update, query, target_id)
+            elif action == "cancel_all":
+                await self._handle_cancel_all_callback(update, query, target_id)
+            elif action == "reopen_pub":
+                await self._handle_republish_callback(update, query, target_id)
+            elif action == "reopen_show_all":
+                await self._render_republicar_list(query.message, show_all_published=True)
+            elif action == "summary_open":
+                await self._handle_summary_callback(update, query, target_id)
             return
 
         if action in {"inv_confirm", "inv_ignore", "inv_edit"}:
+            await self._answer_query(query)
             if action == "inv_edit":
                 chat_id = update.effective_chat.id if update.effective_chat else self.settings.telegram_admin_chat_id
                 self.awaiting_ig_refine_by_chat.pop(chat_id, None)
@@ -1983,18 +2023,30 @@ class NelHealthCoachBot(BillingBotMixin):
         proposal_id = target_id
         session = self.pending_proposals.get(proposal_id)
         if session is None:
-            await query.edit_message_reply_markup(reply_markup=None)
-            await self._send_admin_message(
-                "⚠️ Esta propuesta ya expiró o fue procesada anteriormente."
+            await self._answer_query(
+                query,
+                "⚠️ Esta propuesta ya expiró o fue procesada anteriormente.",
+                show_alert=True,
             )
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except Exception:
+                pass
             return
 
         if session.status != "pending":
-            await query.edit_message_reply_markup(reply_markup=None)
-            await self._send_admin_message(
-                f"ℹ️ Esta propuesta ya se encuentra en estado: <code>{html.escape(session.status)}</code>."
+            await self._answer_query(
+                query,
+                f"ℹ️ Esta propuesta ya está en estado: {session.status}.",
+                show_alert=True,
             )
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except Exception:
+                pass
             return
+
+        await self._answer_query(query)
 
         file_name = str(session.file_metadata.get("name", session.file_metadata.get("id")))
         chat_id = update.effective_chat.id if update.effective_chat else self.settings.telegram_admin_chat_id
@@ -3235,28 +3287,26 @@ class NelHealthCoachBot(BillingBotMixin):
                 self.settings.state_file_path,
             )
 
-            dm_summary = (
-                f"Activa en webhook (keyword={proposal.keyword}"
-                + (", con mensaje DM personalizado)" if proposal.dm_message.strip() else ")")
-                if proposal.has_keyword_cta
-                else "No requerida (sin palabra clave)"
-            )
-            loc_line = (
-                f"📍 <b>Ubicación (IG):</b> {html.escape(location_label)}"
-                + (" (aplicada)\n" if location_id else " (pendiente de location_id)\n")
-                if location_label
-                else ""
-            )
-            await self._send_admin_message(
-                "🎉 <b>¡Publicación completada con éxito!</b>\n\n"
-                f"📁 <b>Archivo:</b> <code>{html.escape(file_name)}</code>\n"
-                f"📸 <b>IG Media ID:</b> <code>{html.escape(media_id)}</code>\n"
-                + loc_line
-                + f"📣 <b>Meta Ads (IG):</b> {html.escape(ads_summary)}\n"
-                f"🎵 <b>TikTok (Orgánico):</b> {html.escape(tiktok_summary)}\n"
-                f"🤖 <b>Auto-DM / Replies (IG):</b> {html.escape(dm_summary)}\n"
-                "🔒 <b>Drive:</b> Permiso público revocado y marcado como <code>PUBLISHED</code>."
-            )
+            summary_lines = [
+                "🎉 <b>¡Publicación completada con éxito!</b>\n",
+                f"📁 <b>Archivo:</b> <code>{html.escape(file_name)}</code>",
+                f"📸 <b>IG Media ID:</b> <code>{html.escape(media_id)}</code>",
+            ]
+            if location_label:
+                loc_suffix = "aplicada" if location_id else "sin location_id"
+                summary_lines.append(
+                    f"📍 <b>Ubicación:</b> {html.escape(location_label)} ({loc_suffix})"
+                )
+            if proposal.promote_in_ads:
+                summary_lines.append(f"📣 <b>Meta Ads:</b> {html.escape(ads_summary)}")
+            if is_video and not is_carousel and proposal.publish_to_tiktok:
+                summary_lines.append(f"🎵 <b>TikTok:</b> {html.escape(tiktok_summary)}")
+            if proposal.has_keyword_cta:
+                kw_label = proposal.keyword or "INFO"
+                summary_lines.append(
+                    f"🤖 <b>Auto-DM (IG):</b> Activo (<code>{html.escape(kw_label)}</code>)"
+                )
+            await self._send_admin_message("\n".join(summary_lines))
             await self._delete_proposal_cards(session)
             logger.info("Flujo completo finalizado para '%s' (media_id=%s).", file_name, media_id)
 
@@ -3566,6 +3616,7 @@ class NelHealthCoachBot(BillingBotMixin):
         )
         actor = self._resolve_admin_actor_name(update)
         if action == "pauta_show_all":
+            await self._answer_query(query)
             try:
                 await self._render_pautas_list_and_send(show_all=True, edit_query=query)
             except Exception as exc:
@@ -3574,6 +3625,7 @@ class NelHealthCoachBot(BillingBotMixin):
             return
 
         if action in {"pauta_refresh", "pauta_list"}:
+            await self._answer_query(query)
             want_all = (
                 target_id == "all"
                 or (target_id == "back" and getattr(self, "cached_pautas_show_all", False))
@@ -3587,10 +3639,14 @@ class NelHealthCoachBot(BillingBotMixin):
 
         item = self.cached_unpublished_pautas.get(target_id)
         if item is None:
-            await self._send_admin_message(
-                "⚠️ La lista de pautas expiró. Ejecuta /pautas nuevamente para refrescarla."
+            await self._answer_query(
+                query,
+                "⚠️ La lista de pautas expiró. Ejecuta /pautas nuevamente.",
+                show_alert=True,
             )
             return
+
+        await self._answer_query(query)
 
         entry = item.entry
         if action == "pauta_open":
@@ -4922,35 +4978,21 @@ class NelHealthCoachBot(BillingBotMixin):
         if not self._is_authorized_admin(update):
             return
         await update.effective_message.reply_text(
-            "🤖 <b>Agente @nelhealthcoach activo</b>\n\n"
-            f"Reviso <code>Publicaciones</code> en Google Drive cada <b>{self.poll_interval_minutes} min</b> "
-            f"y atiendo comentarios/DMs desde el webhook (puerto <b>{self.settings.webhook_port}</b>).\n\n"
-            "📌 <b>Control diario y agenda</b>\n"
-            "• /resumen — Qué tienes pendiente hoy con paso a paso y botones\n"
-            "• /status — <b>Cola automática del bot</b>: solo lo que se va a publicar solo y cuándo (si no aparece aquí, NO está programado)\n"
-            "• /calendario — <b>Mapa de 14 días</b>: muestra qué días ya tienen envío en cola (🕒), cuáles están solo en el Doc sin programar (⚠️) y huecos libres (⬜)\n\n"
-            "✏️ <b>Pautas y videos</b>\n"
-            "• /pautas — <b>Ver/editar el Doc Pautas</b>: lista pautas sin publicar (y botón <i>Ver todas</i> para ver las publicadas, reabrir o programar)\n"
-            "• /check — <b>Buscar videos NUEVOS en Drive</b>: escanea <code>Publicaciones</code> por archivos que aún NO tienen pauta en el Doc\n"
-            "• /republicar — <b>Rescatar atrasadas o borradas de IG</b> para reabrirlas y volver a programar\n"
-            "• /cancelar — Quitar publicaciones de la cola o descartar propuestas\n"
-            "• <b>Enviar video (≤20 MB) por chat</b> — Con caption opcional (se conserva tal cual) para armar la pauta y subirlo directo a <code>Publicaciones</code>\n\n"
-            "💬 <b>Interacción y creación</b>\n"
-            "• /mensajes (o /dms) — Consultar DMs y solicitudes de mensajes en IG\n"
-            "• /recursos — Escanear y listar archivos en <code>Guías PDF y recursos</code>\n"
-            "• /sugerencias (o /suggest) — Analizar tendencias y sugerir ideas virales\n"
-            "• /guion [tema] — Generar guion hablado listo para grabar y guardarlo en Drive\n\n"
-            "📊 <b>Métricas y sistema</b>\n"
-            "• /metricas [anterior | semana N | fecha] — Generar informe semanal en Google Docs\n"
-            "• /captures — Ver captures de estadísticas de TikTok guardados\n"
-            "• /token — Verificar vigencia y renovar <code>META_ACCESS_TOKEN</code>\n"
-            "• /id — Ver tu Chat ID personal\n\n"
-            "💼 <b>Finanzas y Facturación</b>\n"
-            "• /finanzas — Resumen rápido del módulo financiero\n"
-            "• /gastos [MM | YYYY/MM | anterior] — Desglose de gastos por categoría\n"
-            "• /facturas [MM | YYYY/MM | anterior] — Listar facturas registradas\n"
-            "• /check_facturas [MM | YYYY/MM | anterior] — Escanear facturas nuevas en Drive\n"
-            "• /informe_gastos [MM | YYYY/MM | anterior] — Generar/actualizar Google Doc de gastos",
+            "🤖 <b>Agente @nelhealthcoach activo</b> "
+            f"(Drive cada {self.poll_interval_minutes} min · webhook puerto {self.settings.webhook_port})\n\n"
+            "📌 <b>Comandos principales</b>\n"
+            "• /resumen — Pendientes de hoy con botones\n"
+            "• /pautas — Ver, editar o programar el Doc Pautas\n"
+            "• /calendario — Mapa editorial de 14 días\n"
+            "• /status — Cola automática programada\n"
+            "• /check — Escanear videos nuevos en Drive\n"
+            "• /mensajes — Revisar DMs y solicitudes de IG\n"
+            "• /metricas — Informe semanal (Instagram, Ads y TikTok)\n"
+            "• /finanzas — Resumen financiero y facturas\n\n"
+            "🛠️ <b>Otros comandos</b>\n"
+            "• /republicar · /cancelar · /recursos · /sugerencias · /guion [tema]\n"
+            "• /captures · /gastos · /facturas · /check_facturas · /informe_gastos · /token · /id\n"
+            "• <i>También puedes enviar un video (≤20 MB) directo por aquí con su caption.</i>",
             parse_mode=ParseMode.HTML,
         )
 
@@ -6346,15 +6388,15 @@ class NelHealthCoachBot(BillingBotMixin):
         current_week_key = format_tiktok_week_key(now)
 
         if action == "tt_report":
+            await self._answer_query(query)
             week_key = target_id.strip()
             try:
                 target_dt, period_label = parse_tiktok_week_key(week_key, tz=self.settings.tzinfo)
             except ValueError as exc:
                 await query.message.reply_text(f"⚠️ {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
                 return
-            await query.message.reply_text(
-                f"📊 Generando/actualizando informe semanal de <b>{html.escape(period_label)}</b> "
-                "(incluyendo captures de TikTok)...",
+            report_status_msg = await query.message.reply_text(
+                f"📊 Actualizando informe semanal de <b>{html.escape(period_label)}</b>...",
                 parse_mode=ParseMode.HTML,
             )
             try:
@@ -6362,18 +6404,24 @@ class NelHealthCoachBot(BillingBotMixin):
             except Exception as exc:
                 logger.exception("Error actualizando informe semanal desde capture: %s", exc)
                 await self.notify_error(f"Error actualizando informe semanal: {exc}")
+            finally:
+                await self._safe_delete_message_obj(report_status_msg)
             return
 
         if action in {"tt_mvb_prev", "tt_mvb_curr"}:
             if ":" not in target_id:
+                await self._answer_query(query)
                 return
             source_week_key, batch_id = target_id.split(":", 1)
             capture_ids = self._capture_batch_ids.get(batch_id) or []
             if not capture_ids:
-                await query.message.reply_text(
-                    "ℹ️ Este lote pertenece a una sesión anterior o ya fue movido. Usa /captures para revisar o limpiar esa semana."
+                await self._answer_query(
+                    query,
+                    "ℹ️ Este lote pertenece a una sesión anterior. Usa /captures.",
+                    show_alert=True,
                 )
                 return
+            await self._answer_query(query)
             arg = ["anterior"] if action == "tt_mvb_prev" else []
             target_dt, period_label = resolve_metrics_reference_dt(arg, now)
             target_week_num, _, _ = compute_month_week_info(target_dt)
@@ -6422,26 +6470,29 @@ class NelHealthCoachBot(BillingBotMixin):
 
         if action == "tt_delb":
             if ":" not in target_id:
+                await self._answer_query(query)
                 return
             week_key, batch_id = target_id.split(":", 1)
             capture_ids = self._capture_batch_ids.pop(batch_id, [])
             if not capture_ids:
-                await query.message.reply_text(
-                    "ℹ️ Este lote pertenece a una sesión anterior o ya fue descartado. Usa /captures para limpiar la semana."
+                await self._answer_query(
+                    query,
+                    "ℹ️ Este lote ya fue descartado o pertenece a otra sesión. Usa /captures.",
+                    show_alert=True,
                 )
                 return
-            removed_count = await asyncio.to_thread(
+            await self._answer_query(query)
+            await asyncio.to_thread(
                 remove_tiktok_weekly_captures_batch,
                 week_key,
                 capture_ids,
                 self.settings.state_file_path,
             )
-            await query.edit_message_text(
-                f"🗑️ Lote descartado: se eliminaron <b>{removed_count}</b> capture(s) de <code>{html.escape(week_key)}</code>.",
-                parse_mode=ParseMode.HTML,
-            )
+            await self._delete_query_message(query)
             return
 
+        if action in {"tt_mv_prev", "tt_mv_curr", "tt_del", "tt_clear", "tt_list"}:
+            await self._answer_query(query)
         if action in {"tt_mv_prev", "tt_mv_curr"}:
             if ":" not in target_id:
                 return
@@ -6636,23 +6687,20 @@ class NelHealthCoachBot(BillingBotMixin):
             return
 
         extra = (
-            f" Ya tienes <b>{pending_in_memory}</b> tarjeta(s) pendiente(s) arriba sin responder/ignorar."
+            f" Tienes <b>{pending_in_memory}</b> tarjeta(s) pendiente(s) arriba."
             if pending_in_memory > 0
             else ""
         )
-        diag_note = (
-            "\n\n⚠️ <b>Meta devolvió 0 conversaciones por API.</b> Si ves solicitudes abiertas en la app de Instagram, "
-            "casi siempre significa una de estas 3 cosas:\n"
-            "• Tu App en <code>developers.facebook.com</code> sigue en <b>Modo Desarrollo</b> o con <b>Acceso Estándar</b> en <code>instagram_manage_messages</code> (Meta oculta mensajes de cuentas públicas que no sean Testers hasta aprobar <i>App Review / Acceso Avanzado</i>).\n"
-            "• La solicitud está en <i>Solicitudes ocultas/spam</i> o lleva >30 días sin actividad (Meta no la expone por API).\n"
-            "• En Instagram móvil: <i>Herramientas conectadas → Permitir acceso a los mensajes</i>.\n\n"
-            "ℹ️ <i>Mientras tanto, el flujo automático principal (Private Reply + respuesta pública por palabra clave en comentarios) funciona sin App Review y sigue activo.</i>"
-            if threads_count == 0
-            else "\n\n<i>Nota: Meta solo expone solicitudes activas de los últimos 30 días y requiere tener activado 'Permitir acceso a los mensajes' en Instagram.</i>"
-        )
+        if threads_count == 0:
+            await update.effective_message.reply_text(
+                f"✅ Sin mensajes o solicitudes nuevas (hilos devueltos por Meta: <b>0</b>).{extra}\n\n"
+                "⚠️ <b>Si ves solicitudes en la app de IG:</b> verifica <i>Permitir acceso a los mensajes</i> en Instagram "
+                "y que la app en Meta tenga Acceso Avanzado / modo Live en <code>instagram_manage_messages</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
         await update.effective_message.reply_text(
-            f"✅ Revisión completada: no hay mensajes o solicitudes nuevas sin procesar "
-            f"(hilos devueltos por Meta: <b>{threads_count}</b> | sin responder detectados: <b>{total_found}</b>).{extra}{diag_note}",
+            f"✅ Sin mensajes o solicitudes nuevas (<b>{threads_count}</b> hilos revisados, <b>{total_found}</b> sin responder).{extra}",
             parse_mode=ParseMode.HTML,
         )
 
@@ -6922,35 +6970,43 @@ class NelHealthCoachBot(BillingBotMixin):
         if action == "ig_reply_send":
             await self._clear_prompt_messages(chat_id)
             if ":" not in target_id:
+                await self._answer_query(query)
                 return
             interaction_id, idx_raw = target_id.split(":", 1)
             session = self.pending_ig_interactions.get(interaction_id)
             if session is None:
-                await query.message.reply_text("ℹ️ Esta interacción ya expiró de memoria.")
+                await self._answer_query(query, "ℹ️ Esta interacción ya expiró de memoria.", show_alert=True)
                 return
             if session.status != "pending":
-                await query.message.reply_text(
-                    f"ℹ️ Ya fue gestionada por {session.handled_by or 'otro administrador'}."
+                await self._answer_query(
+                    query,
+                    f"ℹ️ Ya fue gestionada por {session.handled_by or 'otro administrador'}.",
+                    show_alert=True,
                 )
                 return
             try:
                 opt_idx = int(idx_raw)
                 chosen = session.suggested_replies[opt_idx]
             except (ValueError, IndexError):
-                await query.message.reply_text("⚠️ Opción de respuesta inválida.")
+                await self._answer_query(query, "⚠️ Opción de respuesta inválida.", show_alert=True)
                 return
+            await self._answer_query(query)
             await self._send_ig_interaction_reply(session, chosen, actor_name=actor)
             return
 
         session = self.pending_ig_interactions.get(target_id)
         if session is None:
-            await query.message.reply_text("ℹ️ Esta interacción ya expiró de memoria.")
+            await self._answer_query(query, "ℹ️ Esta interacción ya expiró de memoria.", show_alert=True)
             return
         if session.status != "pending":
-            await query.message.reply_text(
-                f"ℹ️ Ya fue gestionada por {session.handled_by or 'otro administrador'}."
+            await self._answer_query(
+                query,
+                f"ℹ️ Ya fue gestionada por {session.handled_by or 'otro administrador'}.",
+                show_alert=True,
             )
             return
+
+        await self._answer_query(query)
 
         if action == "ig_reply_refine":
             self.awaiting_ig_reply_by_chat.pop(chat_id, None)
@@ -7280,7 +7336,7 @@ class NelHealthCoachBot(BillingBotMixin):
                 f"• <b>Antigüedad:</b> {html.escape(age_str)}\n"
                 f"• <b>Vigencia estimada (Testing):</b> {html.escape(rem_str)}\n"
                 f"• <b>Detalle:</b> {html.escape(status.message)}"
-                f"{steps if (not status.is_valid or status.needs_renewal or notify_always) else ''}"
+                f"{steps if (not status.is_valid or status.needs_renewal) else ''}"
             )
             sent_id = await self._send_tech_admin_message(
                 msg,
@@ -8003,22 +8059,15 @@ class NelHealthCoachBot(BillingBotMixin):
 
         lines = [
             "<b>📊 Estado del Agente y Cola</b>",
-            f"• Propuestas esperando aprobación: <b>{len(pending)}</b>",
-            f"• Comentarios/DMs pendientes en memoria: <b>{len(pending_ig)}</b>",
-            f"• Publicaciones programadas en cola: <b>{len(scheduled_entries)}</b>",
+            f"• Pendientes: <b>{len(pending)}</b> propuesta(s) · <b>{len(pending_ig)}</b> IG · <b>{len(scheduled_entries)}</b> en cola",
             f"• Finanzas ({bill_month}/{bill_year}): <b>{bill_summary.total_invoices}</b> factura(s) · <b>${bill_summary.total_usd:,.2f} USD</b>",
         ]
         if is_tech_caller:
             lines.append(token_line)
-        lines.extend([
-            f"• Administradores configurados: <b>{len(self.settings.telegram_admin_chat_ids)} chat(s)</b>",
-            f"• Meta Ads público guardado: <code>{html.escape(self.settings.meta_saved_audience_name)}</code>",
-            (
-                f"• TikTok (@nelhealthcoachoficial, Orgánico): <b>Configurado ({html.escape(self.settings.tiktok_publish_mode)})</b>"
-                if self.settings.tiktok_enabled
-                else "• TikTok (@nelhealthcoachoficial, Orgánico): <i>Sin credenciales TIKTOK_* en .env</i>"
-            ),
-        ])
+        if self.settings.tiktok_enabled:
+            lines.append(f"• TikTok (@nelhealthcoachoficial): <b>{html.escape(self.settings.tiktok_publish_mode)}</b>")
+        else:
+            lines.append("• TikTok (@nelhealthcoachoficial): <i>Sin credenciales TIKTOK_* en .env</i>")
 
         if scheduled_entries:
             lines.append("\n<b>🕒 Cola programada:</b>")

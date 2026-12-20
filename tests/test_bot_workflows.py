@@ -2965,6 +2965,98 @@ class TestTelegramChatCleanup(unittest.IsolatedAsyncioTestCase):
             restored = bot_restarted.pending_proposals["pub_rehyd"]
             self.assertEqual(restored.admin_messages, {1001: 912})
 
+    async def test_expired_callback_uses_popup_alert_and_tt_delb_deletes_message(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+
+            query = MagicMock()
+            query.data = "approve:no_such_id"
+            query.answer = AsyncMock()
+            query.edit_message_reply_markup = AsyncMock()
+            upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio"),
+                callback_query=query,
+            )
+            await bot_ctrl.handle_callback(upd, SimpleNamespace())
+
+            query.answer.assert_awaited_once()
+            self.assertTrue(query.answer.call_args.kwargs.get("show_alert"))
+            mock_tg_bot.send_message.assert_not_awaited()
+
+            # tt_delb deletes the batch message directly instead of editing to leftover text
+            bot_ctrl._capture_batch_ids["b1"] = ["cap_1"]
+            q_del = MagicMock()
+            q_del.data = "tt_delb:2026-W51:b1"
+            q_del.answer = AsyncMock()
+            q_del.message = MagicMock()
+            q_del.message.delete = AsyncMock()
+            upd_del = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio"),
+                callback_query=q_del,
+            )
+            with patch("telegram_bot.remove_tiktok_weekly_captures_batch", return_value=1):
+                await bot_ctrl.handle_callback(upd_del, SimpleNamespace())
+            q_del.message.delete.assert_awaited_once()
+
+    async def test_proposal_card_omits_organic_ads_detail_and_oauth_hides_steps_when_healthy(self) -> None:
+        from drive_service import GoogleOAuthStatus
+        from gemini_agent import PostProposal
+        from telegram_bot import ProposalSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+            long_dm = "Hola! " + ("Paso importante para cuidar tu salud metabólica. " * 10)
+            prop = PostProposal(
+                content_summary="Resumen",
+                has_presenter_on_camera=True,
+                post_category="MAIN",
+                short_title="Dominadas",
+                hook_title="Fuerza",
+                caption="Caption.",
+                hashtags="#a #b #c #d #e",
+                trend_alignment="Tendencia",
+                media_type="REELS",
+                scheduled_time="2026-12-21T19:30:00-04:00",
+                schedule_reasoning="R",
+                promote_in_ads=False,
+                ads_daily_budget_usd=0.0,
+                ads_duration_days=0,
+                ads_recommendation="Explicación larga innecesaria cuando es orgánico.",
+                has_keyword_cta=True,
+                keyword="FUERZA",
+                target_link="https://nelhealthcoach.com",
+                dm_message=long_dm,
+                public_reply_text="Revisa tu DM",
+            )
+            card = bot_ctrl._format_session_html(
+                ProposalSession(
+                    proposal_id="p_short",
+                    month_folder_id="m12",
+                    file_metadata={"id": "f1", "name": "11. DOMINADAS.mp4"},
+                    guidelines_text="",
+                    proposal=prop,
+                )
+            )
+            self.assertIn("⚪ Orgánico", card)
+            self.assertNotIn("Explicación larga innecesaria", card)
+            self.assertIn("…", card)
+
+            bot_ctrl._resolve_tech_admin_chat_ids = AsyncMock(return_value=[1001])
+            healthy_oauth = GoogleOAuthStatus(
+                enabled=True,
+                is_valid=True,
+                needs_renewal=False,
+                age_days=1.0,
+                days_until_7d_expiry=6,
+                message="Token activo.",
+            )
+            with patch("telegram_bot.check_google_oauth_token_health", return_value=healthy_oauth):
+                await bot_ctrl.check_google_oauth_health(notify_always=True, target_chat_id=1001)
+            oauth_msg = mock_tg_bot.send_message.call_args.kwargs["text"]
+            self.assertNotIn("Pasos para renovar", oauth_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

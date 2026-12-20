@@ -214,14 +214,9 @@ async def run_monthly_drive_review(
             drive_url = f"https://drive.google.com/drive/folders/{month_folder_id}"
             pub_url = f"https://drive.google.com/drive/folders/{pub_folder_id}"
             await bot_controller.notify_info(
-                f"👋 <b>¡Hola! Ha iniciado otro mes (<code>{year_str}/{month_str}</code>)</b> "
-                "y ya he creado la carpeta correspondiente junto con sus subcarpetas "
-                "(<code>01. Finanzas</code>, <code>02. Videos crudos</code>, <code>03. Publicaciones</code>, "
-                "<code>04. Estadísticas de Redes sociales</code>, <code>05. Plantillas</code> y <code>06. Plantillas de video</code>) "
-                "y el documento <b>Pautas</b> en la raíz del mes."
+                f"👋 <b>Nuevo mes iniciado: <code>{year_str}/{month_str}</code></b>"
                 f"{rollover_summary}\n\n"
-                "📤 Sube los archivos finales a <b>Publicaciones</b> (o envía videos ≤20 MB por aquí) para analizarlos y armar sus pautas.\n\n"
-                f"📁 <a href=\"{pub_url}\">Abrir Publicaciones</a> | 🔗 <a href=\"{drive_url}\">Abrir carpeta {year_str}/{month_str}</a>"
+                f"📁 <a href=\"{pub_url}\">Abrir Publicaciones</a> | 🔗 <a href=\"{drive_url}\">Carpeta {year_str}/{month_str}</a>"
             )
 
         if not month_dirs:
@@ -280,9 +275,7 @@ async def run_monthly_drive_review(
             logger.info("No hay archivos nuevos por procesar en %s/%s.", year_str, month_str)
             if notify_always:
                 await bot_controller.notify_info(
-                    f"✅ Escaneo completado (<code>{year_str}/{month_str}</code>): no hay archivos nuevos pendientes en Drive "
-                    "(todos los multimedia ya están publicados, programados o registrados en Pautas).\n\n"
-                    "Usa /pautas para ver las pautas del Doc sin publicar, /status para ver la cola programada o /resumen para el resumen de pendientes."
+                    f"✅ Escaneo completado (<code>{year_str}/{month_str}</code>): no hay archivos nuevos pendientes en Drive."
                 )
             return
 
@@ -293,13 +286,11 @@ async def run_monthly_drive_review(
             logger.info("No hay archivos nuevos por evaluar en %s/%s.", year_str, month_str)
             if notify_always:
                 preview_names = ", ".join(
-                    html.escape(str(f.get("name", f.get("id", "")))) for f in pending_files[:6]
+                    html.escape(str(f.get("name", f.get("id", "")))) for f in pending_files[:4]
                 )
-                more = f" (+{len(pending_files) - 6} más)" if len(pending_files) > 6 else ""
+                more = f" (+{len(pending_files) - 4})" if len(pending_files) > 4 else ""
                 await bot_controller.notify_info(
-                    f"✅ Escaneo completado (<code>{year_str}/{month_str}</code>): hay <b>{len(pending_files)}</b> archivo(s) "
-                    f"que ya tienen propuesta enviada esperando tu aprobación en Telegram ({preview_names}{more}).\n\n"
-                    "Usa /resumen para ver tus pendientes, /status para ver la cola o /pautas para revisar pautas del documento."
+                    f"✅ <code>{year_str}/{month_str}</code>: <b>{len(pending_files)}</b> archivo(s) esperando aprobación ({preview_names}{more})."
                 )
             return
 
@@ -376,9 +367,7 @@ async def run_monthly_drive_review(
             )
             if notify_always:
                 await bot_controller.notify_info(
-                    f"✅ Escaneo completado (<code>{year_str}/{month_str}</code>): "
-                    f"los {matched_count} archivo(s) detectado(s) ya figuraban en el documento <b>Pautas</b>.\n\n"
-                    "Usa /pautas para listarlos, editarlos o programarlos."
+                    f"✅ <code>{year_str}/{month_str}</code>: los {matched_count} archivo(s) ya figuraban en <b>Pautas</b> (usa /pautas)."
                 )
             return
 
@@ -387,11 +376,6 @@ async def run_monthly_drive_review(
             pending_files=unlisted_files,
             guidelines_text=guidelines_text,
         )
-        if notify_always:
-            await bot_controller.notify_info(
-                f"✅ Escaneo completado (<code>{year_str}/{month_str}</code>): "
-                f"se enviaron <b>{len(unlisted_files)}</b> propuesta(s) nueva(s)."
-            )
 
 
 async def run_agent(settings: Settings) -> None:

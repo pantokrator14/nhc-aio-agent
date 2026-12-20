@@ -688,22 +688,15 @@ class BillingBotMixin:
             return
 
         if action == "inv_ignore":
-            updated = await asyncio.to_thread(
+            await asyncio.to_thread(
                 set_invoice_status,
                 file_id,
                 "IGNORED",
                 extra={"ignored_by": actor},
                 state_path=self.settings.state_file_path,
             )
-            await query.edit_message_text(
-                text=self._format_invoice_html(
-                    updated or rec,
-                    header=f"🗑️ Factura ignorada por {actor}",
-                ),
-                parse_mode=ParseMode.HTML,
-                reply_markup=None,
-                disable_web_page_preview=True,
-            )
+            if hasattr(self, "_safe_delete_message_obj"):
+                await self._safe_delete_message_obj(getattr(query, "message", None))  # type: ignore[attr-defined]
             await self.generate_and_save_monthly_expense_report(
                 year_str=str(rec.get("year", "")),
                 month_str=str(rec.get("month", "")),
@@ -712,14 +705,19 @@ class BillingBotMixin:
             return
 
         if action == "inv_edit":
+            if hasattr(self, "_clear_prompt_messages"):
+                await self._clear_prompt_messages(chat_id)  # type: ignore[attr-defined]
             self.awaiting_invoice_edit_by_chat[chat_id] = file_id
-            await query.message.reply_text(
-                f"✏️ Editando <b>{html.escape(str(rec.get('file_name', file_id)))}</b>.\n\n"
-                "Envía los campos a corregir (por ejemplo:\n"
-                "<code>monto: 49.90, proveedor: OpenAI, fecha: 2026-12-01</code>\n"
-                "o simplemente escribe el monto en USD, o <code>cancelar</code>).",
+            card_mid = getattr(getattr(query, "message", None), "message_id", None)
+            if isinstance(card_mid, int) and hasattr(self, "_awaiting_invoice_card_by_chat"):
+                self._awaiting_invoice_card_by_chat[chat_id] = card_mid  # type: ignore[attr-defined]
+            prompt_msg = await query.message.reply_text(
+                f"✏️ Editando <b>{html.escape(str(rec.get('file_name', file_id)))}</b>.\n"
+                "Envía campos (<code>monto: 49.90, proveedor: OpenAI, fecha: 2026-12-01</code>), solo el monto, o <code>cancelar</code>.",
                 parse_mode=ParseMode.HTML,
             )
+            if hasattr(self, "_remember_prompt_message"):
+                self._remember_prompt_message(chat_id, prompt_msg)  # type: ignore[attr-defined]
 
     async def _handle_pending_invoice_edit_text(
         self,
@@ -732,7 +730,12 @@ class BillingBotMixin:
         if not file_id:
             return False
 
+        if hasattr(self, "_clear_prompt_messages"):
+            await self._clear_prompt_messages(chat_id)  # type: ignore[attr-defined]
+
         if raw_text.strip().lower() in {"cancelar", "/cancel", "salir"}:
+            if hasattr(self, "_awaiting_invoice_card_by_chat"):
+                self._awaiting_invoice_card_by_chat.pop(chat_id, None)  # type: ignore[attr-defined]
             await message.reply_text("❎ Edición de factura cancelada.")
             return True
 
@@ -744,12 +747,12 @@ class BillingBotMixin:
         updated, changes = apply_manual_invoice_edits(rec, raw_text)
         if not changes:
             self.awaiting_invoice_edit_by_chat[chat_id] = file_id
-            await message.reply_text(
-                "⚠️ No pude interpretar ningún campo. Usa formato como:\n"
-                "<code>monto: 49.90, proveedor: OpenAI, fecha: 2026-12-01</code>\n"
-                "o escribe <code>cancelar</code>.",
+            retry_msg = await message.reply_text(
+                "⚠️ Usa formato <code>monto: 49.90, proveedor: OpenAI, fecha: 2026-12-01</code> o <code>cancelar</code>.",
                 parse_mode=ParseMode.HTML,
             )
+            if hasattr(self, "_remember_prompt_message"):
+                self._remember_prompt_message(chat_id, retry_msg)  # type: ignore[attr-defined]
             return True
 
         updated["status"] = "CONFIRMED"
@@ -759,6 +762,10 @@ class BillingBotMixin:
             updated,
             self.settings.state_file_path,
         )
+        if hasattr(self, "_awaiting_invoice_card_by_chat"):
+            old_card_mid = self._awaiting_invoice_card_by_chat.pop(chat_id, None)  # type: ignore[attr-defined]
+            if isinstance(old_card_mid, int) and hasattr(self, "_safe_delete_message"):
+                await self._safe_delete_message(chat_id, old_card_mid)  # type: ignore[attr-defined]
         await message.reply_text(
             self._format_invoice_html(updated, header="✅ Factura actualizada y confirmada"),
             parse_mode=ParseMode.HTML,
