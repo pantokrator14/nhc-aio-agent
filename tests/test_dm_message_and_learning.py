@@ -946,5 +946,191 @@ class TestAutomatedCommentHandling(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(drive_service.is_comment_processed("cmt_comm_1", settings.state_file_path))
 
 
+class TestCommentFollowUpTree(unittest.IsolatedAsyncioTestCase):
+    async def test_follow_up_tree_location_in_person_other_country_link_ack_and_escalation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sa = tmp / "sa.json"
+            sa.write_text("{}", encoding="utf-8")
+            settings = _make_settings(tmp, sa)
+            from dataclasses import replace
+            settings = replace(settings, gemini_api_key="")
+
+            # Step 1: initial location comment gets stored with reply_text and auto_category
+            with patch.object(
+                instagram_webhook, "_send_public_reply", new=AsyncMock(return_value=True)
+            ) as mock_reply_loc:
+                await instagram_webhook._process_comment_event(
+                    settings=settings,
+                    comment_id="c_loc_1",
+                    media_id="m_1",
+                    comment_text="¿Dónde están ubicados?",
+                    username="laura",
+                    from_id="u_laura",
+                    interaction_callback=AsyncMock(),
+                )
+            mock_reply_loc.assert_awaited_once()
+            parent_rec = drive_service.get_processed_comment_record("c_loc_1", settings.state_file_path)
+            self.assertIsNotNone(parent_rec)
+            self.assertEqual(parent_rec["auto_category"], "LOCATION_INQUIRY")
+            self.assertIn("California", parent_rec["reply_text"])
+
+            # Step 2a: follow-up preferring in-person -> California + WhatsApp + web fallback
+            cb_in_person = AsyncMock()
+            with patch.object(
+                instagram_webhook, "_send_public_reply", new=AsyncMock(return_value=True)
+            ) as mock_reply_pres:
+                await instagram_webhook._process_comment_event(
+                    settings=settings,
+                    comment_id="c_loc_2",
+                    media_id="m_1",
+                    comment_text="Prefiero que sea en persona",
+                    username="laura",
+                    from_id="u_laura",
+                    interaction_callback=cb_in_person,
+                    parent_id="c_loc_1",
+                )
+            cb_in_person.assert_not_awaited()
+            pres_text = mock_reply_pres.await_args.kwargs["reply_text"]
+            self.assertIn("California", pres_text)
+            self.assertIn("WhatsApp", pres_text)
+
+            # Step 2b: follow-up from another country -> warm invite to web + WhatsApp if visiting California
+            with patch.object(
+                instagram_webhook, "_send_public_reply", new=AsyncMock(return_value=True)
+            ) as mock_reply_country:
+                await instagram_webhook._process_comment_event(
+                    settings=settings,
+                    comment_id="c_country_1",
+                    media_id="m_1",
+                    comment_text="Soy de México, no estoy en California",
+                    username="carlos",
+                    from_id="u_carlos",
+                    interaction_callback=AsyncMock(),
+                    parent_id="c_loc_1",
+                )
+            country_text = mock_reply_country.await_args.kwargs["reply_text"]
+            self.assertIn("WhatsApp", country_text)
+            self.assertIn("bio", country_text)
+
+            # Step 2c: follow-up asking where the link is -> LINK_HELP
+            with patch.object(
+                instagram_webhook, "_send_public_reply", new=AsyncMock(return_value=True)
+            ) as mock_reply_link:
+                await instagram_webhook._process_comment_event(
+                    settings=settings,
+                    comment_id="c_link_1",
+                    media_id="m_1",
+                    comment_text="No veo el link en la bio",
+                    username="ana",
+                    from_id="u_ana",
+                    interaction_callback=AsyncMock(),
+                    parent_id="c_loc_1",
+                )
+            self.assertIn("nelhealthcoach.com", mock_reply_link.await_args.kwargs["reply_text"])
+
+            # Step 3: follow-up closing ack ("Ok perfecto, ya entro") -> like + ultra-short reply, no Telegram alert
+            cb_ack = AsyncMock()
+            with patch.object(
+                instagram_webhook, "_like_comment", new=AsyncMock(return_value=True)
+            ) as mock_like_ack, patch.object(
+                instagram_webhook, "_send_public_reply", new=AsyncMock(return_value=True)
+            ) as mock_reply_ack:
+                await instagram_webhook._process_comment_event(
+                    settings=settings,
+                    comment_id="c_ack_1",
+                    media_id="m_1",
+                    comment_text="Ok perfecto, ya entro",
+                    username="laura",
+                    from_id="u_laura",
+                    interaction_callback=cb_ack,
+                    parent_id="c_loc_1",
+                )
+            mock_like_ack.assert_awaited_once()
+            self.assertLessEqual(len(mock_reply_ack.await_args.kwargs["reply_text"].split()), 8)
+            ack_rec = drive_service.get_processed_comment_record("c_ack_1", settings.state_file_path)
+            self.assertEqual(ack_rec["auto_category"], "FOLLOWUP_ACK")
+            cb_ack.assert_not_awaited()
+
+            # Step 4: clinical follow-up escalates to Telegram with parent thread_context attached
+            cb_clinical = AsyncMock()
+            await instagram_webhook._process_comment_event(
+                settings=settings,
+                comment_id="c_clin_1",
+                media_id="m_1",
+                comment_text="Tomo metformina, ¿cómo hago en ese caso?",
+                username="laura",
+                from_id="u_laura",
+                interaction_callback=cb_clinical,
+                parent_id="c_loc_1",
+            )
+            cb_clinical.assert_awaited_once()
+            self.assertIn("¿Dónde están ubicados?", cb_clinical.await_args.kwargs["thread_context"])
+
+    async def test_fetch_media_comments_for_polling_collects_unanswered_follow_up_replies(self) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        payload = {
+            "data": [
+                {
+                    "id": "top_1",
+                    "text": "¿Dónde están ubicados?",
+                    "timestamp": now_iso,
+                    "from": {"id": "u_follower", "username": "laura"},
+                    "replies": {
+                        "data": [
+                            {
+                                "id": "rep_own_1",
+                                "text": "Operamos en California y online.",
+                                "timestamp": now_iso,
+                                "from": {"id": "ig_biz_1", "username": "nelhealthcoach"},
+                            },
+                            {
+                                "id": "rep_follow_1",
+                                "text": "Prefiero consulta presencial",
+                                "timestamp": now_iso,
+                                "from": {"id": "u_follower", "username": "laura"},
+                            },
+                        ]
+                    },
+                },
+                {
+                    "id": "top_2",
+                    "text": "Info por favor",
+                    "timestamp": now_iso,
+                    "from": {"id": "u_2", "username": "pedro"},
+                    "replies": {
+                        "data": [
+                            {
+                                "id": "rep_own_2",
+                                "text": "Chequea el link en nuestra bio.",
+                                "timestamp": now_iso,
+                                "from": {"id": "ig_biz_1", "username": "nelhealthcoach"},
+                            }
+                        ]
+                    },
+                },
+            ]
+        }
+        mock_resp = MagicMock()
+        mock_resp.is_error = False
+        mock_resp.json.return_value = payload
+        mock_client = MagicMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+        mock_client.get = AsyncMock(return_value=mock_resp)
+
+        with patch("meta_publisher.httpx.AsyncClient", return_value=mock_client):
+            items = await meta_publisher.fetch_media_comments_for_polling(
+                media_ids=["m_1"],
+                ig_user_id="ig_biz_1",
+                access_token="tok",
+            )
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["comment_id"], "rep_follow_1")
+        self.assertEqual(items[0]["parent_id"], "top_1")
+        self.assertIn("Operamos en California y online.", items[0]["thread_context"])
+
+
 if __name__ == "__main__":
     unittest.main()

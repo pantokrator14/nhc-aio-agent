@@ -16,6 +16,7 @@ from fastapi.responses import PlainTextResponse
 from config import Settings
 from drive_service import (
     get_effective_meta_token,
+    get_processed_comment_record,
     get_published_media,
     is_comment_processed,
     mark_comment_processed,
@@ -216,6 +217,8 @@ async def _process_comment_event(
     username: str,
     from_id: str = "",
     interaction_callback: Callable[..., Awaitable[None]] | None = None,
+    parent_id: str = "",
+    thread_context: str = "",
 ) -> None:
     if comment_id in _INFLIGHT_COMMENT_IDS:
         logger.info(
@@ -229,6 +232,8 @@ async def _process_comment_event(
     like_sent = False
     handled_silently = False
     auto_category = ""
+    sent_reply_text = ""
+    dm_text = ""
     try:
         already_processed = await asyncio.to_thread(
             is_comment_processed,
@@ -238,6 +243,27 @@ async def _process_comment_event(
         if already_processed:
             logger.info("comment_id=%s ya fue procesado; se omite duplicado.", comment_id)
             return
+
+        effective_thread_ctx = thread_context.strip()
+        if not effective_thread_ctx and parent_id.strip():
+            parent_rec = await asyncio.to_thread(
+                get_processed_comment_record,
+                parent_id.strip(),
+                settings.state_file_path,
+            )
+            if parent_rec:
+                ctx_lines: list[str] = []
+                prev_c = str(parent_rec.get("comment_text", "") or "").strip()
+                prev_r = str(parent_rec.get("reply_text", "") or "").strip()
+                prev_cat = str(parent_rec.get("auto_category", "") or "").strip()
+                prev_user = str(parent_rec.get("username", "") or username or "usuario").strip()
+                if prev_c:
+                    ctx_lines.append(f"Comentario inicial (@{prev_user}): {prev_c}")
+                if prev_r:
+                    ctx_lines.append(f"Respuesta previa de Manuel: {prev_r}")
+                elif prev_cat:
+                    ctx_lines.append(f"Categoría previa atendida: {prev_cat}")
+                effective_thread_ctx = "\n".join(ctx_lines)
 
         active_token = await asyncio.to_thread(
             get_effective_meta_token,
@@ -259,6 +285,7 @@ async def _process_comment_event(
             classification = await asyncio.to_thread(
                 classify_ig_comment_for_automation,
                 comment_text=comment_text,
+                thread_context=effective_thread_ctx,
                 api_key=settings.gemini_api_key,
                 model=settings.gemini_model,
             )
@@ -281,17 +308,17 @@ async def _process_comment_event(
                     )
                 return
 
-            if category == "COMMUNITY_AGREEMENT":
+            if category in {"COMMUNITY_AGREEMENT", "FOLLOWUP_ACK"}:
                 auto_category = category
                 handled_silently = True
                 auto_reply = render_auto_comment_reply(
                     category,
                     username=username,
                     seed=comment_id,
-                    custom_reply=classification.community_reply,
+                    custom_reply=classification.community_reply if category == "COMMUNITY_AGREEMENT" else "",
                 )
                 logger.info(
-                    "Comentario de apoyo/comunidad (%s) en comment_id=%s (user=@%s); "
+                    "Comentario breve/seguimiento (%s) en comment_id=%s (user=@%s); "
                     "aplicando like y respuesta corta automática sin notificar a Telegram.",
                     category,
                     comment_id,
@@ -311,11 +338,16 @@ async def _process_comment_event(
                             comment_id=comment_id,
                             reply_text=auto_reply,
                         )
+                        if reply_sent:
+                            sent_reply_text = auto_reply
                 return
 
             if category in {
                 "GENERAL_INFO",
                 "LOCATION_INQUIRY",
+                "IN_PERSON_CALIFORNIA",
+                "OTHER_COUNTRY_ONLINE",
+                "LINK_HELP",
                 "PLANS_INQUIRY",
                 "ADVICE_INQUIRY",
                 "THANKS",
@@ -343,17 +375,26 @@ async def _process_comment_event(
                             comment_id=comment_id,
                             reply_text=auto_reply,
                         )
+                        if reply_sent:
+                            sent_reply_text = auto_reply
                     return
 
             if interaction_callback is not None:
-                await interaction_callback(
-                    interaction_type="COMMENT",
-                    event_id=comment_id,
-                    sender_id=from_id,
-                    sender_username=username,
-                    message_text=comment_text,
-                    media_id=media_id,
-                )
+                cb_kwargs: dict[str, Any] = {
+                    "interaction_type": "COMMENT",
+                    "event_id": comment_id,
+                    "sender_id": from_id,
+                    "sender_username": username,
+                    "message_text": comment_text,
+                    "media_id": media_id,
+                }
+                if effective_thread_ctx:
+                    cb_kwargs["thread_context"] = effective_thread_ctx
+                try:
+                    await interaction_callback(**cb_kwargs)
+                except TypeError:
+                    cb_kwargs.pop("thread_context", None)
+                    await interaction_callback(**cb_kwargs)
             return
 
         keyword = str(media_record.get("keyword", "")).strip().upper()
@@ -400,6 +441,8 @@ async def _process_comment_event(
                     comment_id=comment_id,
                     reply_text=public_reply_text,
                 )
+                if reply_sent:
+                    sent_reply_text = public_reply_text
     except Exception as exc:
         logger.exception(
             "Error inesperado procesando comentario comment_id=%s (media_id=%s): %s",
@@ -420,6 +463,9 @@ async def _process_comment_event(
                     state_path=settings.state_file_path,
                     like_sent=like_sent,
                     auto_category=auto_category,
+                    comment_text=comment_text,
+                    reply_text=sent_reply_text or dm_text,
+                    parent_id=parent_id,
                 )
             except Exception as mark_exc:
                 logger.exception(
@@ -537,6 +583,7 @@ def create_webhook_app(
 
                     comment_id = str(value.get("id", "")).strip()
                     comment_text = str(value.get("text", ""))
+                    parent_id = str(value.get("parent_id", "")).strip()
                     media_obj = value.get("media") if isinstance(value.get("media"), dict) else {}
                     media_id = str(media_obj.get("id", "")).strip()
                     from_obj = value.get("from") if isinstance(value.get("from"), dict) else {}
@@ -576,6 +623,7 @@ def create_webhook_app(
                         username,
                         from_id,
                         interaction_callback,
+                        parent_id,
                     )
 
             # 2. Direct Message events (`entry[].messaging[]` and `entry[].standby[]`)

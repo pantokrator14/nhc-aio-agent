@@ -6819,6 +6819,7 @@ class NelHealthCoachBot(BillingBotMixin):
         sender_username: str,
         message_text: str,
         media_id: str = "",
+        thread_context: str = "",
     ) -> None:
         """Notify admins about an incoming non-keyword IG comment or DM with AI reply drafts."""
         if not event_id or not message_text.strip():
@@ -6861,6 +6862,9 @@ class NelHealthCoachBot(BillingBotMixin):
             if media_ctx.get("permalink"):
                 parts.append(media_ctx["permalink"])
             post_context = " — ".join(parts)
+        if thread_context.strip():
+            prefix = f"{post_context}\n" if post_context else ""
+            post_context = f"{prefix}Hilo previo:\n{thread_context.strip()}"
 
         suggestions: IgReplySuggestions = await asyncio.to_thread(
             generate_ig_reply_suggestions,
@@ -6944,6 +6948,8 @@ class NelHealthCoachBot(BillingBotMixin):
             session.interaction_type == "DM",
             session.interaction_type == "COMMENT",
             self.settings.state_file_path,
+            comment_text=session.message_text,
+            reply_text=reply_text,
         )
         session.status = "replied"
         session.handled_by = actor_name
@@ -7172,6 +7178,8 @@ class NelHealthCoachBot(BillingBotMixin):
                 username=item.get("username", ""),
                 from_id=item.get("from_id", ""),
                 interaction_callback=self.handle_incoming_ig_interaction,
+                parent_id=item.get("parent_id", ""),
+                thread_context=item.get("thread_context", ""),
             )
             processed_count += 1
         return processed_count

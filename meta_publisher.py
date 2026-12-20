@@ -1310,7 +1310,7 @@ async def fetch_media_comments_for_polling(
                 resp = await client.get(
                     f"{GRAPH_API_BASE_URL}/{media_id}/comments",
                     params={
-                        "fields": "id,text,timestamp,from,username,replies{id,from,username}",
+                        "fields": "id,text,timestamp,from,username,replies{id,text,timestamp,from,username}",
                         "limit": min(max(int(per_media_limit), 1), 100),
                         "access_token": access_token,
                     },
@@ -1339,33 +1339,82 @@ async def fetch_media_comments_for_polling(
                     from_obj = comment.get("from") if isinstance(comment.get("from"), dict) else {}
                     from_id = str(from_obj.get("id", "")).strip()
                     username = str(comment.get("username") or from_obj.get("username") or "").strip()
-                    if from_id and from_id == str(ig_user_id):
-                        continue
+                    top_is_own = bool(from_id and from_id == str(ig_user_id))
 
                     ts_raw = str(comment.get("timestamp", "")).strip()
                     ts_dt = _parse_meta_timestamp(ts_raw) if ts_raw else None
-                    if ts_dt is not None and ts_dt < cutoff_utc:
-                        continue
 
-                    replies = ((comment.get("replies") or {}).get("data") or [])
-                    already_replied_by_us = any(
-                        isinstance(rep, dict)
-                        and str(((rep.get("from") or {}).get("id", ""))).strip() == str(ig_user_id)
-                        for rep in replies
-                    )
-                    if already_replied_by_us:
-                        continue
+                    replies = [
+                        r for r in ((comment.get("replies") or {}).get("data") or [])
+                        if isinstance(r, dict) and r.get("id")
+                    ]
+                    if any(r.get("timestamp") for r in replies):
+                        replies.sort(
+                            key=lambda r: _parse_meta_timestamp(str(r.get("timestamp", "")))
+                            or datetime.min.replace(tzinfo=timezone.utc)
+                        )
 
-                    collected.append(
-                        {
-                            "comment_id": cid,
-                            "media_id": media_id,
-                            "text": text,
-                            "username": username,
-                            "from_id": from_id,
-                            "timestamp": ts_raw,
-                        }
-                    )
+                    last_own_idx = -1
+                    for r_idx, rep in enumerate(replies):
+                        rep_from_id = str(((rep.get("from") or {}).get("id", ""))).strip()
+                        if rep_from_id and rep_from_id == str(ig_user_id):
+                            last_own_idx = r_idx
+
+                    if not top_is_own and last_own_idx < 0:
+                        if ts_dt is None or ts_dt >= cutoff_utc:
+                            collected.append(
+                                {
+                                    "comment_id": cid,
+                                    "media_id": media_id,
+                                    "text": text,
+                                    "username": username,
+                                    "from_id": from_id,
+                                    "timestamp": ts_raw,
+                                    "parent_id": "",
+                                    "thread_context": "",
+                                }
+                            )
+
+                    # Collect unanswered follow-up replies after our latest reply (or on our own comment).
+                    if top_is_own or last_own_idx >= 0:
+                        own_reply_text = (
+                            str(replies[last_own_idx].get("text", "") or "").strip()
+                            if last_own_idx >= 0
+                            else ""
+                        )
+                        ctx_parts: list[str] = []
+                        if top_is_own and text:
+                            ctx_parts.append(f"Comentario previo de Manuel: {text}")
+                        elif text:
+                            ctx_parts.append(f"Comentario inicial (@{username or 'usuario'}): {text}")
+                        if own_reply_text:
+                            ctx_parts.append(f"Respuesta previa de Manuel: {own_reply_text}")
+                        thread_ctx = "\n".join(ctx_parts)
+
+                        for rep in replies[last_own_idx + 1 :]:
+                            rep_id = str(rep.get("id", "")).strip()
+                            rep_text = str(rep.get("text", "") or "").strip()
+                            rep_from = rep.get("from") if isinstance(rep.get("from"), dict) else {}
+                            rep_from_id = str(rep_from.get("id", "")).strip()
+                            if not rep_id or (rep_from_id and rep_from_id == str(ig_user_id)):
+                                continue
+                            rep_ts_raw = str(rep.get("timestamp", "")).strip()
+                            rep_ts_dt = _parse_meta_timestamp(rep_ts_raw) if rep_ts_raw else None
+                            if rep_ts_dt is not None and rep_ts_dt < cutoff_utc:
+                                continue
+                            rep_username = str(rep.get("username") or rep_from.get("username") or "").strip()
+                            collected.append(
+                                {
+                                    "comment_id": rep_id,
+                                    "media_id": media_id,
+                                    "text": rep_text,
+                                    "username": rep_username,
+                                    "from_id": rep_from_id,
+                                    "timestamp": rep_ts_raw,
+                                    "parent_id": cid,
+                                    "thread_context": thread_ctx,
+                                }
+                            )
     except Exception as exc:
         logger.warning("Error consultando comentarios recientes de IG: %s", exc)
 

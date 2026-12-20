@@ -1129,6 +1129,19 @@ def is_comment_processed(
     return str(comment_id) in state["processed_comments"]
 
 
+def get_processed_comment_record(
+    comment_id: str,
+    state_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Return persisted record for a processed `comment_id`, if present."""
+    clean_id = str(comment_id or "").strip()
+    if not clean_id:
+        return None
+    state = load_state(state_path)
+    rec = state.get("processed_comments", {}).get(clean_id)
+    return dict(rec) if isinstance(rec, dict) else None
+
+
 def mark_comment_processed(
     comment_id: str,
     media_id: str,
@@ -1138,6 +1151,9 @@ def mark_comment_processed(
     state_path: Path | str | None = None,
     like_sent: bool = False,
     auto_category: str = "",
+    comment_text: str = "",
+    reply_text: str = "",
+    parent_id: str = "",
 ) -> None:
     """Record a handled `comment_id` in `state.json` to prevent duplicate replies/DMs."""
     path = _get_state_path(state_path)
@@ -1158,6 +1174,12 @@ def mark_comment_processed(
             record["like_sent"] = True
         if auto_category:
             record["auto_category"] = auto_category
+        if comment_text.strip():
+            record["comment_text"] = comment_text.strip()[:400]
+        if reply_text.strip():
+            record["reply_text"] = reply_text.strip()[:400]
+        if parent_id.strip():
+            record["parent_id"] = parent_id.strip()
         state["processed_comments"][str(comment_id)] = record
         _save_state_unlocked(state, path)
 

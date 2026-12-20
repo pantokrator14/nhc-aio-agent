@@ -1815,9 +1815,13 @@ IgCommentCategory = Literal[
     "EMOJI_ONLY",
     "GENERAL_INFO",
     "LOCATION_INQUIRY",
+    "IN_PERSON_CALIFORNIA",
+    "OTHER_COUNTRY_ONLINE",
+    "LINK_HELP",
     "PLANS_INQUIRY",
     "ADVICE_INQUIRY",
     "COMMUNITY_AGREEMENT",
+    "FOLLOWUP_ACK",
     "THANKS",
     "PRAISE",
     "SPECIFIC_QUESTION",
@@ -1830,10 +1834,14 @@ class IgCommentClassification(BaseModel):
     category: IgCommentCategory = Field(
         description=(
             "EMOJI_ONLY si es solo emojis, GIF, risas, '@menciones' o reacción casual muy corta tipo 'Fu🔥😂', 'uff', 'jaja'; "
-            "LOCATION_INQUIRY si pregunta dónde están ubicados, en qué ciudad/país operan o si atienden presencialmente; "
+            "IN_PERSON_CALIFORNIA si pide o prefiere consulta presencial/en persona, menciona ir/visitar California o pregunta por WhatsApp para cita presencial; "
+            "OTHER_COUNTRY_ONLINE si aclara que está en otro país/fuera de California o pregunta cómo hacer si no puede ir presencial; "
+            "LINK_HELP si dice que no ve o no encuentra el link/enlace/página de la bio o pide que se lo indiquen; "
+            "LOCATION_INQUIRY si pregunta inicialmente dónde están ubicados o en qué ciudad/país operan; "
             "GENERAL_INFO si pide información general, 'info', 'quiero saber más' o 'cómo empiezo'; "
             "PLANS_INQUIRY si pregunta por planes, precios, costos, horarios, disponibilidad o cómo agendar consulta; "
             "ADVICE_INQUIRY si pide un consejo, tip, recomendación o revisión de análisis/exámenes de laboratorio; "
+            "FOLLOWUP_ACK si responde a un comentario previo de Manuel confirmando/cerrando amablemente ('ok perfecto', 'listo ya entro', 'entendido gracias'); "
             "COMMUNITY_AGREEMENT si es un comentario positivo de apoyo, coincidencia con el video, reflexión o ánimo sin pregunta ('Exacto', 'Toma sol. Duerme bien. CAMINAAAA.', 'Estoy contigo amigo, nunca es tarde'); "
             "THANKS si es solo agradecimiento ('gracias', 'muchas gracias'); "
             "PRAISE si son felicitaciones o elogios directos ('felicidades', 'excelente video', 'bravo'); "
@@ -1870,10 +1878,22 @@ _AUTO_REPLY_POOLS: dict[str, tuple[str, ...]] = {
         "¡Hola {mention}! 💪 Nos encanta verte motivado/a 🙌 Dale un vistazo al link en nuestra bio para descubrir todo lo que tenemos para acompañarte 🚀",
     ),
     "LOCATION_INQUIRY": (
-        "¡Hola {mention}! Físicamente operamos en California 🇺🇸, pero puedes agendar una sesión individual conmigo desde cualquier lugar 💪✨ Entra a la página de nuestra bio y solicita una sesión individual. ¡Te espero! 💚",
-        "¡Qué gusto saludarte {mention}! 🙌 Físicamente operamos en California, pero atendemos de forma personalizada online 🚀 Entra al link de nuestra bio y agenda tu sesión individual conmigo. ¡Te espero! 💚",
-        "¡Hola {mention}! 💚 Nuestra base física está en California, y puedes agendar una sesión individual conmigo estés donde estés ✨ Ingresa a la página de nuestra bio para solicitar tu sesión individual. ¡Nos vemos pronto! 💪",
-        "¡Saludos {mention}! 🌟 Físicamente nos encontramos en California, pero puedes dar ese paso conmigo desde casa 💪 Entra al link de nuestra bio y solicita una sesión individual. ¡Te espero! 💚",
+        "¡Hola {mention}! Físicamente operamos en California 🇺🇸 (ahí hacemos las sesiones presenciales), pero atendemos online a todo el mundo 💪✨ Entra al link de nuestra bio para agendar tu sesión; y si en algún momento estás en California puedes concretar cita presencial por WhatsApp. ¡Te espero! 💚",
+        "¡Qué gusto saludarte {mention}! 🙌 Nuestras sesiones presenciales son en California, pero si estás en otro país o estado puedes agendar tu sesión online en el link de nuestra bio 🚀 Y si algún día visitas California, concretamos por WhatsApp. ¡Te espero! 💚",
+        "¡Hola {mention}! 💚 Operamos físicamente en California 🇺🇸 y atendemos de forma online a cualquier país ✨ Ingresa a la página de nuestra bio para solicitar tu sesión; o si llegas a estar en California, puedes coordinar presencial por WhatsApp 💪",
+    ),
+    "IN_PERSON_CALIFORNIA": (
+        "¡Claro {mention}! 🙌 Las sesiones presenciales las realizamos en California 🇺🇸. Si no estás en California, te invitamos amablemente a agendar tu sesión online en la página de nuestra bio; y si en algún momento visitas California, puedes concretar tu cita por WhatsApp (lo encuentras en nuestra web) 💚",
+        "¡Con gusto {mention}! ✨ Nuestras consultas presenciales son únicamente en California 🇺🇸. Si te encuentras en otro país, entra al link de nuestra bio para atenderte online; y si algún día estás por California, puedes coordinar una cita presencial por WhatsApp 💪💚",
+        "¡Hola {mention}! 💚 Si estás en California puedes concretar una sesión presencial escribiéndonos por WhatsApp (disponible en la página de nuestra bio) 🇺🇸; y si estás fuera de California, te esperamos con gusto de forma online desde nuestra web ✨",
+    ),
+    "OTHER_COUNTRY_ONLINE": (
+        "¡Qué gusto saludarte hasta allá {mention}! 🌍💚 Para personas en otros países fuera de California atendemos online con el mismo acompañamiento cercano 💪 Entra al link de nuestra bio para ver los planes y agendar; y si algún día vienes a California, puedes concretar presencial por WhatsApp 🙌",
+        "¡Bienvenido/a {mention}! 🙌 Aunque las sesiones presenciales son solo en California, trabajamos de forma online con pacientes de todo el mundo ✨ Te invito amablemente a entrar a la página de nuestra bio; y si en algún momento estás en California, coordinamos por WhatsApp 💚",
+    ),
+    "LINK_HELP": (
+        "¡Claro {mention}! 💚 Toca nuestro perfil (@nelhealthcoach) arriba y justo debajo de la descripción verás el enlace directo a nuestra página web (nelhealthcoach.com) para revisar planes, sesiones y WhatsApp 🙌✨",
+        "¡Con gusto {mention}! 👇 Entra a nuestro perfil @nelhealthcoach y pulsa el link en la biografía (nelhealthcoach.com); ahí puedes agendar tu sesión o escribirnos si estás en California 💪💚",
     ),
     "PLANS_INQUIRY": (
         "¡Hola {mention}! 🚀 Qué gran paso estás por dar hacia tu salud y vitalidad 💪✨ Ingresa al link de nuestra bio para consultar nuestros planes, horarios y opciones de consulta. ¡Te esperamos!",
@@ -1894,6 +1914,12 @@ _AUTO_REPLY_POOLS: dict[str, tuple[str, ...]] = {
         "¡Con todo! 🔥",
         "¡Totalmente! 💚",
     ),
+    "FOLLOWUP_ACK": (
+        "¡Te esperamos! 💚",
+        "¡Con mucho gusto! 🙌",
+        "¡Nos vemos pronto! 💪",
+        "¡Excelente! ✨💚",
+    ),
     "THANKS": (
         "¡Es un placer poder ser de ayuda {mention}! 💚🔥 Síguenos para más consejos prácticos y no olvides chequear el link en nuestra bio para llevar tu salud al siguiente nivel ✨",
         "¡Con todo el gusto {mention}! 🙌 Nos motiva saber que te aporta valor 💪 Síguenos y explora el link en nuestra bio para más información y herramientas 💚",
@@ -1913,7 +1939,34 @@ _LAUGHTER_RE = re.compile(r"^(?:j[aeiou]+|h[aeiou]+|x+d+|lol|fu+|uff+|wepa|epa)+
 _LOCATION_HINT_RE = re.compile(
     r"\b(?:donde\s+(?:estan|están|se\s+encuentran|operan|atienden|quedan|viven)|"
     r"en\s+que\s+(?:ciudad|pais|país|estado|parte)|ubicacion|ubicación|ubicados|"
-    r"direccion|dirección|fisicamente|físicamente|presencial|de\s+donde\s+son)\b",
+    r"direccion|dirección|fisicamente|físicamente|de\s+donde\s+son)\b",
+    re.IGNORECASE,
+)
+_IN_PERSON_HINT_RE = re.compile(
+    r"\b(?:presencial|presenciales|en\s+persona|cara\s+a\s+cara|personalmente|"
+    r"cita\s+presencial|consulta\s+presencial|whatsapp|"
+    r"(?:si|cuando)\s+(?:estoy|este|esté|vaya|visite|viaje)\s+(?:a|en)\s+california|"
+    r"en\s+que\s+parte\s+de\s+california|vivo\s+en\s+california)\b",
+    re.IGNORECASE,
+)
+_OTHER_COUNTRY_ONLINE_RE = re.compile(
+    r"\b(?:no\s+estoy\s+en\s+california|fuera\s+de\s+california|otro\s+pais|otro\s+país|"
+    r"otros\s+paises|otros\s+países|desde\s+(?:mexico|méxico|colombia|espana|españa|venezuela|"
+    r"argentina|chile|peru|perú|ecuador|miami|florida|texas|nueva\s+york)|"
+    r"soy\s+de\s+(?:mexico|méxico|colombia|espana|españa|venezuela|argentina|chile|peru|perú|ecuador)|"
+    r"no\s+puedo\s+ir\s+(?:presencial|a\s+california))\b",
+    re.IGNORECASE,
+)
+_LINK_HELP_HINT_RE = re.compile(
+    r"\b(?:no\s+(?:veo|encuentro|sale|aparece)\s+(?:el\s+)?(?:link|enlace|url)|"
+    r"(?:cual|cuál|donde|dónde)\s+(?:es|esta|está)\s+(?:el\s+)?(?:link|enlace|pagina|página|web)|"
+    r"(?:pasa|pasame|pásame|enviame|envíame)\s+(?:el\s+)?(?:link|enlace)|"
+    r"como\s+entro\s+a\s+(?:la\s+)?(?:pagina|página|bio))\b",
+    re.IGNORECASE,
+)
+_FOLLOWUP_ACK_RE = re.compile(
+    r"\b(?:ok|okay|vale|perfecto|listo|entendido|genial|dale|bueno|super|súper|"
+    r"chevere|chévere|ya\s+(?:entro|voy|revise|revisé|agende|agendé|mire|miré))\b",
     re.IGNORECASE,
 )
 _PLANS_SCHEDULE_HINT_RE = re.compile(
@@ -1988,7 +2041,11 @@ def render_auto_comment_reply(
     return _clean_mention_placeholders(pool[idx], username)
 
 
-def _deterministic_comment_fallback(comment_text: str) -> IgCommentClassification:
+def _deterministic_comment_fallback(
+    comment_text: str,
+    *,
+    thread_context: str = "",
+) -> IgCommentClassification:
     """Safe rule-based fallback when Gemini classification is unavailable."""
     if is_emoji_or_reaction_only(comment_text):
         return IgCommentClassification(category="EMOJI_ONLY", reason="Solo emojis o reacción sin texto.")
@@ -2001,6 +2058,24 @@ def _deterministic_comment_fallback(comment_text: str) -> IgCommentClassificatio
         return IgCommentClassification(
             category="SPECIFIC_QUESTION",
             reason="Caso administrativo, soporte o interacción farmacológica/clínica compleja.",
+        )
+
+    if _IN_PERSON_HINT_RE.search(norm):
+        return IgCommentClassification(
+            category="IN_PERSON_CALIFORNIA",
+            reason="Preferencia o consulta por sesión presencial en California / WhatsApp.",
+        )
+
+    if _OTHER_COUNTRY_ONLINE_RE.search(norm):
+        return IgCommentClassification(
+            category="OTHER_COUNTRY_ONLINE",
+            reason="Seguidor fuera de California o en otro país; invitar a web y opción WhatsApp en California.",
+        )
+
+    if _LINK_HELP_HINT_RE.search(norm):
+        return IgCommentClassification(
+            category="LINK_HELP",
+            reason="Seguimiento pidiendo ubicación del enlace/web en la biografía.",
         )
 
     if _LOCATION_HINT_RE.search(norm):
@@ -2033,6 +2108,12 @@ def _deterministic_comment_fallback(comment_text: str) -> IgCommentClassificatio
         return IgCommentClassification(
             category="SPECIFIC_QUESTION",
             reason="Pregunta específica de seguidor.",
+        )
+
+    if thread_context.strip() and word_count <= 10 and _FOLLOWUP_ACK_RE.search(norm):
+        return IgCommentClassification(
+            category="FOLLOWUP_ACK",
+            reason="Confirmación o cierre amable tras respuesta previa en el hilo.",
         )
 
     if word_count <= 10 and re.search(
@@ -2081,10 +2162,11 @@ def classify_ig_comment_for_automation(
     *,
     comment_text: str,
     post_context: str = "",
+    thread_context: str = "",
     api_key: str | None = None,
     model: str | None = None,
 ) -> IgCommentClassification:
-    """Classify a non-keyword IG comment to decide auto-handling vs human admin escalation."""
+    """Classify a non-keyword IG comment (and optional thread history) for auto-reply tree."""
     if is_emoji_or_reaction_only(comment_text):
         return IgCommentClassification(
             category="EMOJI_ONLY",
@@ -2093,36 +2175,43 @@ def classify_ig_comment_for_automation(
 
     clean_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
     if not clean_key:
-        return _deterministic_comment_fallback(comment_text)
+        return _deterministic_comment_fallback(comment_text, thread_context=thread_context)
 
     client, resolved_model = _resolve_client_and_model(clean_key, model)
+    thread_block = (
+        f"Historial previo del hilo (este comentario es un seguimiento):\n{thread_context.strip()}\n\n"
+        if thread_context.strip()
+        else ""
+    )
     prompt = (
-        "Clasifica este comentario de Instagram en UNA sola categoría para decidir si se responde automáticamente "
-        "o si se notifica al equipo humano:\n\n"
+        "Clasifica este comentario de Instagram en UNA sola categoría dentro de nuestro árbol de respuestas "
+        "para decidir si se responde automáticamente o si se notifica al equipo humano:\n\n"
         f"Contexto de la publicación: {post_context or 'N/A'}\n"
-        f"Comentario exacto:\n{comment_text.strip()}\n\n"
+        f"{thread_block}"
+        f"Comentario nuevo exacto:\n{comment_text.strip()}\n\n"
         "Reglas estrictas de clasificación (minimiza las notificaciones humanas; solo escala a SPECIFIC_QUESTION cuando realmente haga falta):\n"
         "1. EMOJI_ONLY: emojis, GIFs (texto vacío), risas ('jajaja'), '@menciones' o reacciones/jerga casual muy corta sin contenido ni pregunta "
         "(ej. 'Fu🔥😂', 'uff 🔥', 'jaja', 'ok 👍', '👏'). No se responde, solo se da like.\n"
-        "2. LOCATION_INQUIRY: preguntas sobre dónde están ubicados, en qué ciudad/país/estado operan o si atienden presencialmente "
-        "(ej. '¿dónde se encuentran?', '¿en qué país están?', '¿atienden presencial?').\n"
-        "3. GENERAL_INFO: solicitud general de información o ganas de empezar "
+        "2. IN_PERSON_CALIFORNIA: pregunta o responde diciendo que prefiere consulta presencial / en persona, pregunta en qué parte de California atienden o pregunta por WhatsApp para cita presencial "
+        "(ej. 'prefiero presencial', '¿puedo ir en persona?', 'cuando vaya a California quiero cita').\n"
+        "3. OTHER_COUNTRY_ONLINE: aclara que vive en otro país o fuera de California y pregunta cómo haría si no puede ir presencial.\n"
+        "4. LINK_HELP: dice que no ve o no encuentra el link/enlace de la bio o pide que le indiquen dónde está la página.\n"
+        "5. LOCATION_INQUIRY: pregunta inicialmente dónde están ubicados o en qué ciudad/país/estado operan.\n"
+        "6. GENERAL_INFO: solicitud general de información o ganas de empezar "
         "(ej. 'info', 'información', 'hola me gustaría saber más', 'quiero más información', 'me interesa').\n"
-        "4. PLANS_INQUIRY: preguntas sobre planes, precios, costos, horarios, disponibilidad o cómo agendar consulta "
+        "7. PLANS_INQUIRY: preguntas sobre planes, precios, costos, horarios, disponibilidad o cómo agendar consulta "
         "(ej. '¿cuánto cuesta la consulta?', '¿qué horarios tienen?', '¿qué planes ofrecen?').\n"
-        "5. ADVICE_INQUIRY: preguntas pidiendo consejos, tips, recomendaciones de salud/alimentación/sueño/ayuno/hábitos "
-        "o ayuda para revisar/interpretar análisis o exámenes de laboratorio "
-        "(ej. '¿qué me aconsejas para dormir mejor?', '¿qué puedo desayunar para el hígado graso?', '¿me puedes revisar mis análisis de laboratorio?'). "
-        "Para ADVICE_INQUIRY redacta `advice_reply` (2-3 líneas en voz cercana de Manuel, sin abusar de la palabra 'real' ni de muletillas repetitivas): "
-        "da un consejito breve y abierto (sin diagnosticar ni prescribir dosis; en análisis de laboratorio señala que cada marcador debe verse en contexto completo) "
-        "y PRIORIZA el CTA para que entre a la página/link de nuestra bio y solicite una sesión individual.\n"
-        "6. COMMUNITY_AGREEMENT: comentarios positivos de apoyo, coincidencia con el video, reflexión personal o ánimo hacia Manuel/la comunidad SIN hacer pregunta "
-        "(ej. 'Toma sol. Duerme bien. CAMINAAAA.', 'Estoy contigo amigo! La edad es solo un número y nunca es tarde para empezar!', 'Totalmente de acuerdo'). "
-        "Para COMMUNITY_AGREEMENT redacta `community_reply` de 1 a 2 palabras máximo, súper natural como el propio Manuel (ej. '¡Exacto! 💪', '¡Ánimo! 🙌', '¡Así es! 💚', '¡Con todo! 🔥').\n"
-        "7. THANKS: agradecimiento puro sin pregunta adicional (ej. 'gracias', 'muchas gracias Manuel 🙏').\n"
-        "8. PRAISE: felicitaciones o elogios directos al contenido sin pregunta adicional "
-        "(ej. 'felicidades', 'excelente video', 'qué buen contenido', 'bravo', 'un crack 🔥').\n"
-        "9. SPECIFIC_QUESTION: SOLO casos que SÍ requieren intervención humana directa en Telegram: soporte de pagos/citas ya realizadas, reclamos, "
+        "8. ADVICE_INQUIRY: preguntas pidiendo consejos, tips, recomendaciones de salud/alimentación/sueño/ayuno/hábitos "
+        "o ayuda para revisar/interpretar análisis o exámenes de laboratorio. "
+        "Para ADVICE_INQUIRY redacta `advice_reply` (2-3 líneas en voz cercana de Manuel, sin abusar de la palabra 'real'): "
+        "da un consejito breve y abierto (sin diagnosticar ni prescribir dosis) y PRIORIZA el CTA a la página/link de nuestra bio para solicitar sesión individual.\n"
+        "9. FOLLOWUP_ACK: cuando ya existe historial previo en el hilo y el seguidor responde confirmando o cerrando amablemente sin nueva pregunta "
+        "(ej. 'ok perfecto', 'listo ya entro a la página', 'entendido gracias', 'súper').\n"
+        "10. COMMUNITY_AGREEMENT: comentarios positivos de apoyo, coincidencia con el video, reflexión personal o ánimo hacia Manuel/la comunidad SIN hacer pregunta. "
+        "Para COMMUNITY_AGREEMENT redacta `community_reply` de 1 a 2 palabras máximo, súper natural (ej. '¡Exacto! 💪', '¡Ánimo! 🙌', '¡Así es! 💚', '¡Con todo! 🔥').\n"
+        "11. THANKS: agradecimiento puro inicial sin historial previo (ej. 'gracias', 'muchas gracias Manuel 🙏').\n"
+        "12. PRAISE: felicitaciones o elogios directos al contenido sin pregunta adicional.\n"
+        "13. SPECIFIC_QUESTION: SOLO casos que SÍ requieren intervención humana directa en Telegram: soporte de pagos/citas ya realizadas, reclamos, "
         "colaboraciones/prensa o interacciones complejas con medicamentos/embarazo que no sean un simple consejo."
     )
 
@@ -2144,7 +2233,7 @@ def classify_ig_comment_for_automation(
     except Exception as exc:
         logger.warning("Fallo clasificando comentario IG con Gemini; usando fallback determinista: %s", exc)
 
-    return _deterministic_comment_fallback(comment_text)
+    return _deterministic_comment_fallback(comment_text, thread_context=thread_context)
 
 
 class ResourceSummaryResult(BaseModel):
