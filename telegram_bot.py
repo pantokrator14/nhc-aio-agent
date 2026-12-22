@@ -36,7 +36,11 @@ from telegram.ext import (
 
 from billing_bot import BillingBotMixin
 from billing_gemini import compute_month_expense_summary as _compute_month_expense_summary
-from billing_service import get_month_invoices as _get_month_invoices
+from billing_service import (
+    get_month_invoices as _get_month_invoices,
+    looks_like_invoice_caption as _looks_like_invoice_caption,
+    looks_like_tiktok_caption as _looks_like_tiktok_caption,
+)
 from config import Settings
 from drive_service import (
     SPANISH_WEEKDAYS,
@@ -609,8 +613,10 @@ class NelHealthCoachBot(BillingBotMixin):
         self.notified_google_oauth_day: str = ""
         self.last_google_oauth_status: GoogleOAuthStatus | None = None
         self._media_group_week_cache: dict[str, tuple[datetime, str, float]] = {}
+        self._media_group_kind_cache: dict[str, tuple[str, float]] = {}
         self._capture_batches: dict[int, CaptureBatch] = {}
         self._capture_batch_ids: dict[str, list[str]] = {}
+        self._invoice_batches: dict[int, Any] = {}
         self.capture_batch_delay_seconds: float = 2.5
         self._known_admin_profiles: dict[int, dict[str, str]] = {}
         self._awaiting_prompt_messages: dict[int, list[int]] = {}
@@ -1995,8 +2001,9 @@ class NelHealthCoachBot(BillingBotMixin):
                 await self._handle_summary_callback(update, query, target_id)
             return
 
-        if action in {"inv_confirm", "inv_ignore", "inv_edit"}:
-            await self._answer_query(query)
+        if action in {"inv_confirm", "inv_ignore", "inv_edit", "inv_catmenu", "inv_catback", "inv_setcat"}:
+            if action in {"inv_confirm", "inv_ignore", "inv_edit"}:
+                await self._answer_query(query)
             if action == "inv_edit":
                 chat_id = update.effective_chat.id if update.effective_chat else self.settings.telegram_admin_chat_id
                 self.awaiting_ig_refine_by_chat.pop(chat_id, None)
@@ -4992,7 +4999,7 @@ class NelHealthCoachBot(BillingBotMixin):
             "🛠️ <b>Otros comandos</b>\n"
             "• /republicar · /cancelar · /recursos · /sugerencias · /guion [tema]\n"
             "• /captures · /gastos · /facturas · /check_facturas · /informe_gastos · /token · /id\n"
-            "• <i>También puedes enviar un video (≤20 MB) directo por aquí con su caption.</i>",
+            "• <i>Envía videos (≤20 MB) con su caption o facturas (foto/PDF, opcional categoría en la descripción).</i>",
             parse_mode=ParseMode.HTML,
         )
 
@@ -5975,6 +5982,9 @@ class NelHealthCoachBot(BillingBotMixin):
                     "extraction": extraction,
                     "image_sha256": img_hash,
                     "caption": caption,
+                    "tg_file_id": tg_file_id,
+                    "mime_type": mime_type,
+                    "raw_bytes": raw_bytes,
                 }
             except Exception as exc:
                 logger.exception("Error analizando capture de TikTok (%s): %s", tg_file_id, exc)
@@ -6005,6 +6015,7 @@ class NelHealthCoachBot(BillingBotMixin):
         )
 
         valid_payloads: list[dict[str, Any]] = []
+        rejected_invoice_candidates: list[tuple[str, str, str, bytes]] = []
         rejected_count = 0
         error_count = 0
         for res in results:
@@ -6014,6 +6025,15 @@ class NelHealthCoachBot(BillingBotMixin):
             extraction = res["extraction"]
             if not extraction.is_tiktok_analytics:
                 rejected_count += 1
+                if isinstance(res.get("raw_bytes"), (bytes, bytearray)):
+                    rejected_invoice_candidates.append(
+                        (
+                            str(res.get("tg_file_id", "")),
+                            str(res.get("mime_type", "image/jpeg")),
+                            str(res.get("caption", "")),
+                            bytes(res["raw_bytes"]),
+                        )
+                    )
                 continue
             payload = extraction.model_dump()
             payload["source_caption"] = res.get("caption", "")
@@ -6047,10 +6067,19 @@ class NelHealthCoachBot(BillingBotMixin):
             self._capture_batch_ids[batch.batch_id] = list(added_ids)
 
         if not valid_payloads and rejected_count > 0 and error_count == 0:
+            if rejected_invoice_candidates and not batch.has_explicit_week:
+                handled_as_invoice = await self.process_invoice_fallback_from_capture_batch(
+                    chat_id=chat_id,
+                    bot=bot,
+                    items=rejected_invoice_candidates,
+                    status_message=batch.status_message,
+                )
+                if handled_as_invoice:
+                    return
             final_text = (
-                "⚠️ <b>Las imágenes enviadas no parecen captures de estadísticas de TikTok.</b>\n"
-                "No se guardó ninguna métrica.\n\n"
-                "Si deseas subir una pauta de video o imagen para publicar, súbela a Google Drive en la carpeta del mes."
+                "⚠️ <b>Las imágenes enviadas no parecen captures de estadísticas de TikTok ni facturas.</b>\n"
+                "No se guardó ningún archivo.\n\n"
+                "Para subir una factura manualmente, incluye la palabra <code>factura</code> o la categoría en la descripción."
             )
             reply_markup = None
         else:
@@ -6303,12 +6332,64 @@ class NelHealthCoachBot(BillingBotMixin):
             reply_markup=self._build_session_keyboard(session),
         )
 
+    def _resolve_media_group_kind(
+        self,
+        caption: str,
+        media_group_id: str | None = None,
+    ) -> str:
+        """Route photo/image albums cleanly between `invoice` and `tiktok`."""
+        now_mono = time.monotonic()
+        stale = [k for k, (_, ts) in self._media_group_kind_cache.items() if now_mono - ts > 120]
+        for k in stale:
+            self._media_group_kind_cache.pop(k, None)
+
+        if _looks_like_invoice_caption(caption) and not _looks_like_tiktok_caption(caption):
+            if media_group_id:
+                self._media_group_kind_cache[media_group_id] = ("invoice", now_mono)
+            return "invoice"
+        if _looks_like_tiktok_caption(caption):
+            if media_group_id:
+                self._media_group_kind_cache[media_group_id] = ("tiktok", now_mono)
+            return "tiktok"
+        if media_group_id and media_group_id in self._media_group_kind_cache:
+            return self._media_group_kind_cache[media_group_id][0]
+        return "auto"
+
+    async def handle_admin_invoice_document(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Queue PDF invoice documents uploaded directly in the Telegram chat."""
+        if not self._is_authorized_admin(update):
+            return
+        message = update.effective_message
+        chat = update.effective_chat
+        if message is None or chat is None or not message.document:
+            return
+
+        doc = message.document
+        mime_type = str(doc.mime_type or "application/pdf")
+        file_name = str(doc.file_name or f"factura_{doc.file_unique_id or doc.file_id[:8]}.pdf")
+        caption = str(message.caption or "").strip()
+        media_group_id = getattr(message, "media_group_id", None)
+        await self.enqueue_invoice_upload(
+            message,
+            int(chat.id),
+            context.bot,
+            tg_file_id=doc.file_id,
+            file_name=file_name,
+            mime_type=mime_type,
+            caption=caption,
+            media_group_id=media_group_id,
+        )
+
     async def handle_admin_media_capture(
         self,
         update: Update,
         context: ContextTypes.DEFAULT_TYPE,
     ) -> None:
-        """Queue incoming TikTok Analytics screenshots into a debounced per-chat batch."""
+        """Route incoming images cleanly between invoice uploads and TikTok Analytics captures."""
         if not self._is_authorized_admin(update):
             return
         message = update.effective_message
@@ -6318,17 +6399,33 @@ class NelHealthCoachBot(BillingBotMixin):
 
         tg_file_id = ""
         mime_type = "image/jpeg"
+        file_name = ""
         if message.photo:
             tg_file_id = message.photo[-1].file_id
+            file_name = f"factura_{tg_file_id[-8:]}.jpg"
         elif message.document and str(message.document.mime_type or "").startswith("image/"):
             tg_file_id = message.document.file_id
             mime_type = str(message.document.mime_type or "image/jpeg")
+            file_name = str(message.document.file_name or f"factura_{tg_file_id[-8:]}.jpg")
         else:
             return
 
         chat_id = int(chat.id)
         caption = str(message.caption or "").strip()
         media_group_id = getattr(message, "media_group_id", None)
+        route = self._resolve_media_group_kind(caption, media_group_id)
+        if route == "invoice":
+            await self.enqueue_invoice_upload(
+                message,
+                chat_id,
+                context.bot,
+                tg_file_id=tg_file_id,
+                file_name=file_name,
+                mime_type=mime_type,
+                caption=caption,
+                media_group_id=media_group_id,
+            )
+            return
         target_dt, period_label, is_current_week, has_explicit = self._resolve_capture_target_week(
             caption,
             media_group_id=media_group_id,
@@ -8155,6 +8252,12 @@ def register_handlers(application: Application, bot_controller: NelHealthCoachBo
         MessageHandler(
             (filters.PHOTO | filters.Document.IMAGE) & ~filters.COMMAND,
             bot_controller.handle_admin_media_capture,
+        )
+    )
+    application.add_handler(
+        MessageHandler(
+            filters.Document.PDF & ~filters.COMMAND,
+            bot_controller.handle_admin_invoice_document,
         )
     )
     application.add_handler(

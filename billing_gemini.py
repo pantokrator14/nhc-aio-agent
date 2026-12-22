@@ -11,7 +11,7 @@ from typing import Any, Literal
 from google.genai import types
 from pydantic import BaseModel, Field
 
-from billing_service import BILLING_CATEGORIES
+from billing_service import BILLING_CATEGORIES, CATEGORY_NAME_BY_KEY
 from gemini_agent import (
     GeminiAgentError,
     _delete_gemini_file_quietly,
@@ -84,6 +84,52 @@ class ExtractedInvoice(BaseModel):
         default="",
         description="Máximo 1 frase corta (<=18 palabras) solo si hay un dato contable relevante (ej. cubierto con crédito, moneda extranjera, datos parciales); vacío si todo está normal.",
     )
+    suggested_category_key: str = Field(
+        default="",
+        description=(
+            "Clave exacta de la categoría recomendada según el gasto: "
+            "'infraestructura_ia', 'diseno_edicion', 'pautas_marketing', "
+            "'operaciones_otros', 'honorarios_profesionales' o 'compra_equipos'."
+        ),
+    )
+    category_reasoning: str = Field(
+        default="",
+        description="Razón muy breve (<=14 palabras) de por qué corresponde esa categoría.",
+    )
+    matches_existing_file_id: str = Field(
+        default="",
+        description=(
+            "Si este archivo es un duplicado O una captura adicional/continuación de la MISMA factura "
+            "(por ejemplo, parte inferior con ID y tarjeta de una factura ya listada), indica su file_id exacto; "
+            "de lo contrario cadena vacía."
+        ),
+    )
+    match_reason: str = Field(
+        default="",
+        description="Razón breve si coincide con una factura existente (ej. 'Segunda captura: aporta ID y tarjeta').",
+    )
+
+
+class GroupedInvoiceItem(ExtractedInvoice):
+    """One consolidated invoice extracted from one or more screenshots/files of the same batch."""
+
+    file_indices: list[int] = Field(
+        default_factory=list,
+        description="Índices (0-based) de los archivos del lote que pertenecen a esta misma factura.",
+    )
+
+
+class BatchInvoiceExtraction(BaseModel):
+    """Structured result for analyzing 1+ uploaded files together (grouping split screenshots)."""
+
+    invoices: list[GroupedInvoiceItem] = Field(
+        default_factory=list,
+        description="Lista de facturas únicas detectadas (cada una puede agrupar varias capturas de la misma factura).",
+    )
+    non_invoice_indices: list[int] = Field(
+        default_factory=list,
+        description="Índices (0-based) de archivos que NO son facturas, recibos ni comprobantes de gasto.",
+    )
 
 
 class MonthlyExpenseReportResult(BaseModel):
@@ -125,7 +171,7 @@ class MonthExpenseSummary:
 
 
 INVOICE_EXTRACTION_SYSTEM_INSTRUCTION = """Eres el Analista Contable y Financiero de NELHEALTHCOACH LLC.
-Tu tarea es leer facturas, recibos, comprobantes de Meta Ads, suscripciones SaaS/IA, herramientas de diseño y gastos operativos subidos por Julio, Manuel y Yiselle a Google Drive.
+Tu tarea es leer facturas, recibos, comprobantes de Meta Ads, suscripciones SaaS/IA, herramientas de diseño y gastos operativos subidos por Julio, Manuel y Yiselle.
 
 Reglas estrictas de extracción:
 1. NUNCA inventes montos, fechas, proveedores ni números de factura. Si un dato no aparece legible, déjalo vacío o en 0.0 y baja `confidence`.
@@ -133,8 +179,85 @@ Reglas estrictas de extracción:
    - Total final pagado (`total_amount`) vs. subtotal e impuestos.
    - Moneda real (`USD`, `EUR`, `VES`, etc.). Si dice `$` y es un servicio de EE. UU. / SaaS internacional (OpenAI, Meta, DigitalOcean, Adobe, CapCut, Google, Anthropic, etc.), usa `USD`.
    - En Meta Ads o pasarelas, distingue el monto total cobrado (`Amount billed` / `Total`) de límites o saldos pendientes.
-   - Si el documento NO es una factura ni comprobante de gasto (ej. una foto personal, documento de texto sin cobro o guía), marca `is_valid_invoice = false` y explícalo en `notes`.
+   - Si el documento NO es una factura ni comprobante de gasto (ej. una foto personal, captura de estadísticas de TikTok/Instagram, guía o texto sin cobro), marca `is_valid_invoice = false` y explícalo en `notes`.
+3. Capturas divididas o duplicadas (MUY IMPORTANTE):
+   - Es común subir 2 capturas de la MISMA factura (ej. parte superior de Google AI / Google One / Meta Ads con fecha y monto, y parte inferior desplazada con ID de transacción y tarjeta debitada).
+   - Una captura parcial/inferior con ID de transacción, método de pago o detalles de facturación SÍ es un comprobante válido (`is_valid_invoice = true`), incluso si el monto total no aparece visible en esa captura (deja `total_amount = 0.0`).
+   - Cuando se te entregue una lista de `facturas existentes del periodo`, compara cuidadosamente proveedor, fecha, monto, concepto, ID y tarjeta. Si el archivo corresponde a la MISMA factura (duplicado o continuación de pantalla), coloca su `file_id` exacto en `matches_existing_file_id` y explica brevemente en `match_reason`.
+   - Solo deja `matches_existing_file_id` vacío cuando sea claramente una factura/cargo distinto (ej. distinto ID de factura, distinta fecha de cobro mensual, distinto servicio).
+4. Clasificación por categoría (`suggested_category_key`):
+   - `infraestructura_ia`: IA y cloud/tech (Google AI/Gemini/One/Cloud, OpenAI, Anthropic/Claude, hosting, VPS, DigitalOcean, dominios, APIs, servidores, software base).
+   - `diseno_edicion`: diseño, video y creatividad (CapCut, Canva, Adobe, Figma, bancos de stock, audio/música).
+   - `pautas_marketing`: publicidad pagada y marketing (Meta Ads, Facebook/Instagram Ads, Google Ads, TikTok Ads, herramientas de email/marketing).
+   - `operaciones_otros`: gastos operativos generales, comisiones bancarias, trámites legales, suscripciones administrativas que no encajen en las demás.
+   - `honorarios_profesionales`: pagos a personas, editores, diseñadores externos, contadores, abogados, asesores o freelancers.
+   - `compra_equipos`: hardware y equipamiento físico (cámaras, micrófonos, luces, trípodes, computadoras, discos, cables).
+   - Escribe en `category_reasoning` una frase muy corta (<=14 palabras) explicando tu elección.
 """
+
+
+def _format_existing_invoices_context(existing_invoices: list[dict[str, Any]] | None) -> str:
+    if not existing_invoices:
+        return ""
+    compact = [
+        {
+            "file_id": str(rec.get("file_id", "")),
+            "file_name": str(rec.get("file_name", "")),
+            "category_key": str(rec.get("category_key", "")),
+            "vendor": str(rec.get("vendor", "")),
+            "invoice_date": str(rec.get("invoice_date", "")),
+            "total_amount": float(rec.get("total_amount", 0.0) or 0.0),
+            "currency": str(rec.get("currency", "USD")),
+            "invoice_number": str(rec.get("invoice_number", "")),
+            "payment_method": str(rec.get("payment_method", "")),
+            "concept": str(rec.get("concept", ""))[:100],
+        }
+        for rec in existing_invoices[:40]
+        if isinstance(rec, dict) and rec.get("file_id")
+    ]
+    if not compact:
+        return ""
+    return (
+        "\n=== FACTURAS EXISTENTES EN ESTE PERIODO (PARA DETECTAR DUPLICADOS O CAPTURAS COMPLEMENTARIAS) ===\n"
+        f"{json.dumps(compact, ensure_ascii=False)}\n"
+    )
+
+
+def _normalize_suggested_category(raw_key: str) -> str:
+    cleaned = (raw_key or "").strip().lower()
+    if cleaned in CATEGORY_NAME_BY_KEY:
+        return cleaned
+    return ""
+
+
+def _finalize_extracted_invoice(inv: ExtractedInvoice, default_currency: str) -> ExtractedInvoice:
+    currency = (inv.currency or default_currency).strip().upper() or default_currency
+    total_amount = round(max(0.0, float(inv.total_amount or 0.0)), 2)
+    usd_equiv = round(max(0.0, float(inv.usd_equivalent or 0.0)), 2)
+    if currency == "USD" and total_amount > 0 and usd_equiv == 0.0:
+        usd_equiv = total_amount
+
+    return ExtractedInvoice(
+        is_valid_invoice=bool(inv.is_valid_invoice),
+        vendor=inv.vendor.strip(),
+        invoice_number=inv.invoice_number.strip(),
+        invoice_date=inv.invoice_date.strip(),
+        concept=inv.concept.strip(),
+        responsible_person=inv.responsible_person.strip(),
+        subtotal=round(max(0.0, float(inv.subtotal or 0.0)), 2),
+        tax_amount=round(max(0.0, float(inv.tax_amount or 0.0)), 2),
+        total_amount=total_amount,
+        currency=currency,
+        usd_equivalent=usd_equiv,
+        payment_method=inv.payment_method.strip(),
+        billing_type=inv.billing_type,
+        confidence=inv.confidence,
+        notes=inv.notes.strip(),
+        suggested_category_key=_normalize_suggested_category(inv.suggested_category_key),
+        category_reasoning=inv.category_reasoning.strip(),
+        matches_existing_file_id=inv.matches_existing_file_id.strip(),
+        match_reason=inv.match_reason.strip(),
+    )
 
 MONTHLY_REPORT_SYSTEM_INSTRUCTION = """Eres el Contralor Financiero de NELHEALTHCOACH LLC.
 Redacta informes mensuales de gastos claros, breves, ejecutivos y 100% fieles a las cifras exactas calculadas.
@@ -185,6 +308,7 @@ def analyze_invoice_file(
     period_key: str,
     temp_file_path: Path | None = None,
     extracted_text: str = "",
+    existing_invoices: list[dict[str, Any]] | None = None,
     default_currency: str = "USD",
     api_key: str | None = None,
     model: str | None = None,
@@ -198,14 +322,17 @@ def analyze_invoice_file(
         if extracted_text.strip()
         else ""
     )
+    existing_section = _format_existing_invoices_context(existing_invoices)
     prompt = (
         f"Periodo contable de carpeta: {period_key}\n"
         f"Categoría de Drive donde se subió: {category_name}\n"
         f"Nombre del archivo en Drive: {file_name}\n"
         f"Moneda base de referencia: {default_currency}\n"
         f"Regla de alcance temporal: {_period_scope_instruction(period_key)}\n"
+        f"{existing_section}"
         f"{text_section}\n"
-        "Analiza la factura/comprobante adjunto (y/o el texto extraído) y devuelve los campos financieros exactos."
+        "Analiza la factura/comprobante adjunto (y/o el texto extraído), verifica si corresponde a una "
+        "factura ya existente (duplicado o segunda captura complementaria) y devuelve los campos financieros exactos."
     )
 
     uploaded_file: Any = None
@@ -259,28 +386,149 @@ def analyze_invoice_file(
     else:
         raise GeminiAgentError(f"Gemini devolvió respuesta vacía para '{file_name}'.")
 
-    currency = (inv.currency or default_currency).strip().upper() or default_currency
-    total_amount = round(max(0.0, float(inv.total_amount or 0.0)), 2)
-    usd_equiv = round(max(0.0, float(inv.usd_equivalent or 0.0)), 2)
-    if currency == "USD" and total_amount > 0 and usd_equiv == 0.0:
-        usd_equiv = total_amount
+    return _finalize_extracted_invoice(inv, default_currency)
 
-    return ExtractedInvoice(
-        is_valid_invoice=bool(inv.is_valid_invoice),
-        vendor=inv.vendor.strip(),
-        invoice_number=inv.invoice_number.strip(),
-        invoice_date=inv.invoice_date.strip(),
-        concept=inv.concept.strip(),
-        responsible_person=inv.responsible_person.strip(),
-        subtotal=round(max(0.0, float(inv.subtotal or 0.0)), 2),
-        tax_amount=round(max(0.0, float(inv.tax_amount or 0.0)), 2),
-        total_amount=total_amount,
-        currency=currency,
-        usd_equivalent=usd_equiv,
-        payment_method=inv.payment_method.strip(),
-        billing_type=inv.billing_type,
-        confidence=inv.confidence,
-        notes=inv.notes.strip(),
+
+def analyze_invoice_batch(
+    *,
+    items: list[dict[str, Any]],
+    period_key: str,
+    forced_category_name: str = "",
+    caption_hint: str = "",
+    existing_invoices: list[dict[str, Any]] | None = None,
+    default_currency: str = "USD",
+    api_key: str | None = None,
+    model: str | None = None,
+) -> BatchInvoiceExtraction:
+    """Analyze 1+ uploaded invoice files together, grouping split screenshots of the same invoice.
+
+    Each entry in `items` should contain:
+        - `file_name`: str
+        - `temp_file_path`: Path | None
+        - `extracted_text`: str (optional)
+    """
+    if not items:
+        return BatchInvoiceExtraction()
+
+    client, resolved_model = _resolve_client_and_model(api_key, model)
+    uploaded_handles: list[Any] = []
+    contents: list[Any] = []
+
+    try:
+        file_descriptions: list[str] = []
+        for idx, item in enumerate(items):
+            fname = str(item.get("file_name", f"archivo_{idx}"))
+            fpath: Path | None = item.get("temp_file_path")
+            etext = str(item.get("extracted_text", "") or "").strip()
+
+            contents.append(f"[ARCHIVO {idx}: {fname}]")
+            attached_media = False
+            if fpath is not None and fpath.is_file():
+                try:
+                    handle = _upload_media_to_gemini(client, fpath)
+                    uploaded_handles.append(handle)
+                    contents.append(handle)
+                    attached_media = True
+                except Exception as upload_exc:
+                    if not etext:
+                        raise GeminiAgentError(
+                            f"No se pudo subir '{fname}' a Gemini ni extraer texto: {upload_exc}"
+                        ) from upload_exc
+                    logger.warning(
+                        "Falló subida multimodal de '%s' en lote (%s); usando texto extraído.",
+                        fname,
+                        upload_exc,
+                    )
+            if etext:
+                contents.append(f"Texto extraído de ARCHIVO {idx} ({fname}):\n{etext[:8000]}")
+            file_descriptions.append(
+                f"- Índice {idx}: {fname} ({'adjunto visual/PDF' if attached_media else 'texto'})"
+            )
+
+        existing_section = _format_existing_invoices_context(existing_invoices)
+        cat_line = (
+            f"Categoría indicada manualmente por el usuario: {forced_category_name}\n"
+            if forced_category_name
+            else "Categoría no indicada: detecta `suggested_category_key` y `category_reasoning` para cada factura.\n"
+        )
+        caption_line = f"Descripción/caption del usuario: {caption_hint}\n" if caption_hint.strip() else ""
+
+        prompt = (
+            f"Periodo contable de destino: {period_key}\n"
+            f"Moneda base de referencia: {default_currency}\n"
+            f"{cat_line}"
+            f"{caption_line}"
+            f"Regla de alcance temporal: {_period_scope_instruction(period_key)}\n"
+            "Archivos recibidos en este lote:\n"
+            + "\n".join(file_descriptions)
+            + "\n"
+            f"{existing_section}\n"
+            "INSTRUCCIONES CRÍTICAS DE AGRUPACIÓN:\n"
+            "1. Analiza TODOS los archivos en conjunto.\n"
+            "2. Si dos o más archivos son capturas o páginas de la MISMA factura (por ejemplo, captura 0 con fecha/monto "
+            "de Google AI y captura 1 desplazada abajo con ID y tarjeta debitada), AGRÚPALOS en UNA sola entrada de "
+            "`invoices` poniendo ambos índices en `file_indices` (ej. `[0, 1]`) y combinando todos los campos "
+            "(fecha, proveedor, concepto, total_amount SIN duplicar/sumar, invoice_number y payment_method).\n"
+            "3. Si son facturas claramente distintas, crea entradas separadas en `invoices` con sus respectivos `file_indices`.\n"
+            "4. Si algún archivo coincide con una factura ya listada en FACTURAS EXISTENTES, coloca su `file_id` en `matches_existing_file_id`.\n"
+            "5. Todo archivo que NO sea factura/recibo/comprobante de gasto (ej. captura de métricas de TikTok, foto personal) "
+            "va en `non_invoice_indices`."
+        )
+        contents.append(prompt)
+
+        response = client.models.generate_content(
+            model=resolved_model,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=INVOICE_EXTRACTION_SYSTEM_INSTRUCTION,
+                response_mime_type="application/json",
+                response_schema=BatchInvoiceExtraction,
+                temperature=0.1,
+            ),
+        )
+    except GeminiAgentError:
+        raise
+    except Exception as exc:
+        raise GeminiAgentError(
+            f"Error analizando lote de {len(items)} factura(s) con {resolved_model}: {exc}"
+        ) from exc
+    finally:
+        for handle in uploaded_handles:
+            _delete_gemini_file_quietly(client, handle)
+
+    parsed = getattr(response, "parsed", None)
+    if isinstance(parsed, BatchInvoiceExtraction):
+        batch_res = parsed
+    elif response.text:
+        try:
+            batch_res = BatchInvoiceExtraction.model_validate_json(response.text)
+        except Exception as exc:
+            raise GeminiAgentError(
+                f"Salida inválida de Gemini al agrupar facturas: {exc}"
+            ) from exc
+    else:
+        raise GeminiAgentError("Gemini devolvió respuesta vacía al analizar lote de facturas.")
+
+    valid_idx_range = set(range(len(items)))
+    cleaned_invoices: list[GroupedInvoiceItem] = []
+    for raw_item in batch_res.invoices:
+        fin = _finalize_extracted_invoice(raw_item, default_currency)
+        idxs = sorted({int(i) for i in (raw_item.file_indices or []) if int(i) in valid_idx_range})
+        if not idxs and len(items) == 1:
+            idxs = [0]
+        if not fin.is_valid_invoice or not idxs:
+            continue
+        cleaned_invoices.append(
+            GroupedInvoiceItem(
+                **fin.model_dump(),
+                file_indices=idxs,
+            )
+        )
+
+    non_inv = sorted({int(i) for i in (batch_res.non_invoice_indices or []) if int(i) in valid_idx_range})
+    return BatchInvoiceExtraction(
+        invoices=cleaned_invoices,
+        non_invoice_indices=non_inv,
     )
 
 

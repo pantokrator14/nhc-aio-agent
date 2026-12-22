@@ -69,6 +69,29 @@ BILLING_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("compra_equipos", "06. Compra de Equipos"),
 )
 CATEGORY_NAME_BY_KEY: dict[str, str] = dict(BILLING_CATEGORIES)
+CATEGORY_KEYS: tuple[str, ...] = tuple(key for key, _ in BILLING_CATEGORIES)
+
+_CATEGORY_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("infraestructura_ia", ("infraestructura e ia", "infraestructura")),
+    ("diseno_edicion", ("diseno y edicion", "diseno", "edicion")),
+    ("pautas_marketing", ("pautas y marketing", "pautas", "marketing")),
+    ("operaciones_otros", ("operaciones y otros", "operaciones", "otros")),
+    ("honorarios_profesionales", ("honorarios profesionales", "honorarios", "honorario", "profesionales")),
+    ("compra_equipos", ("compra de equipos", "compra de equipo", "equipos", "equipo", "equipamiento")),
+)
+
+_INVOICE_CAPTION_PATTERN = re.compile(
+    r"\b(?:factura|facturas|recibo|recibos|comprobante|comprobantes|gasto|gastos|pago|pagos|finanzas|invoice|receipt|billing)\b",
+    re.IGNORECASE,
+)
+_TIKTOK_CAPTION_PATTERN = re.compile(
+    r"\b(?:tiktok|estad[ií]sticas?|analytics|m[eé]tricas?|captures?|semana\s+(?:pasada|anterior|actual|\d+))\b",
+    re.IGNORECASE,
+)
+
+_CONFIDENCE_RANK: dict[str, int] = {"BAJA": 1, "MEDIA": 2, "ALTA": 3}
+_NON_ACTIVE_INVOICE_STATUSES = {"IGNORED", "NON_INVOICE", "MERGED_INTO"}
+_SKIP_SCAN_INVOICE_STATUSES = {"ANALYZED", "CONFIRMED", "IGNORED", "NON_INVOICE", "MERGED_INTO"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +145,309 @@ def match_category_key(folder_name: str) -> str | None:
     if "compra" in norm_no_num or "equipo" in norm_no_num or "equipamiento" in norm_no_num:
         return "compra_equipos"
     return None
+
+
+def resolve_category_from_text(text: str) -> tuple[str, str] | None:
+    """Detect if a Telegram caption explicitly names one of the 6 billing categories.
+
+    Returns `(category_key, canonical_name)` or `None`. Uses word boundaries to avoid
+    false matches (e.g. `ia` inside `semana` or `guia`).
+    """
+    norm = _normalize_match_text(text or "")
+    if not norm:
+        return None
+
+    # First check exact canonical names (with or without `01.` prefix)
+    for key, canonical in BILLING_CATEGORIES:
+        canon_norm = _normalize_match_text(canonical)
+        canon_no_num = re.sub(r"^\d+\s*[\.\-\):]*\s*", "", canon_norm).strip()
+        if canon_norm and canon_norm in norm:
+            return key, canonical
+        if canon_no_num and re.search(rf"(?<!\w){re.escape(canon_no_num)}(?!\w)", norm):
+            return key, canonical
+
+    # Check word-boundary aliases/keywords (avoid generic single words like 'otros' unless paired with category context)
+    for key, phrases in _CATEGORY_KEYWORDS:
+        for phrase in phrases:
+            if phrase == "otros" and not _INVOICE_CAPTION_PATTERN.search(norm):
+                continue
+            if re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", norm):
+                return key, CATEGORY_NAME_BY_KEY[key]
+
+    # Standalone "ia" only when explicitly used as a category name (e.g. "ia", "cat ia", "factura ia")
+    if re.fullmatch(r"(?:(?:factura|recibo|comprobante|gasto|cat(?:egoria)?|carpeta)\s+)?ia", norm.strip()):
+        return "infraestructura_ia", CATEGORY_NAME_BY_KEY["infraestructura_ia"]
+
+    # Check explicit category number marker (e.g. "cat 01", "carpeta 6", "01.")
+    m_num = re.search(r"\b(?:cat(?:egoria)?|carpeta)?\s*0?([1-6])(?:\s*\.|\b)", norm)
+    if m_num and (
+        re.search(r"\b(?:cat(?:egoria)?|carpeta)\b", norm)
+        or _INVOICE_CAPTION_PATTERN.search(norm)
+        or re.fullmatch(r"0?[1-6]\.?", norm.strip())
+    ):
+        idx = int(m_num.group(1)) - 1
+        return BILLING_CATEGORIES[idx]
+
+    return None
+
+
+def looks_like_invoice_caption(text: str) -> bool:
+    """Return True if a Telegram caption suggests the uploaded file(s) are invoice(s)."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if _INVOICE_CAPTION_PATTERN.search(cleaned):
+        return True
+    return resolve_category_from_text(cleaned) is not None
+
+
+def looks_like_tiktok_caption(text: str) -> bool:
+    """Return True if a Telegram caption clearly refers to TikTok analytics captures."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    return _TIKTOK_CAPTION_PATTERN.search(cleaned) is not None
+
+
+def _normalize_invoice_number(raw: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(raw or "").lower()).strip()
+
+
+def _normalize_vendor_key(raw: str) -> str:
+    cleaned = _normalize_match_text(str(raw or ""))
+    cleaned = re.sub(r"\b(?:inc|llc|ltd|corp|s\.?a\.?|s\.?l\.?|co|com)\b", "", cleaned)
+    return re.sub(r"[^a-z0-9]+", " ", cleaned).strip()
+
+
+def _vendors_compatible(v1: str, v2: str) -> bool:
+    k1 = _normalize_vendor_key(v1)
+    k2 = _normalize_vendor_key(v2)
+    if not k1 or not k2:
+        return True
+    if k1 == k2 or k1 in k2 or k2 in k1:
+        return True
+    t1 = set(k1.split())
+    t2 = set(k2.split())
+    return bool(t1 and t2 and (t1 & t2))
+
+
+def invoices_are_exact_duplicates(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Deterministically detect if two invoice records represent the exact same invoice.
+
+    Never merges two invoices that both have different non-empty `invoice_number` values.
+    """
+    num_a = _normalize_invoice_number(str(a.get("invoice_number", "")))
+    num_b = _normalize_invoice_number(str(b.get("invoice_number", "")))
+    if num_a and num_b:
+        if len(num_a) >= 4 and len(num_b) >= 4:
+            if num_a != num_b:
+                return False
+            return _vendors_compatible(str(a.get("vendor", "")), str(b.get("vendor", "")))
+
+    vendor_a = _normalize_vendor_key(str(a.get("vendor", "")))
+    vendor_b = _normalize_vendor_key(str(b.get("vendor", "")))
+    date_a = str(a.get("invoice_date", "")).strip()
+    date_b = str(b.get("invoice_date", "")).strip()
+    amt_a = round(float(a.get("total_amount", 0.0) or 0.0), 2)
+    amt_b = round(float(b.get("total_amount", 0.0) or 0.0), 2)
+    curr_a = str(a.get("currency", "USD")).strip().upper() or "USD"
+    curr_b = str(b.get("currency", "USD")).strip().upper() or "USD"
+
+    if (
+        vendor_a
+        and vendor_b
+        and _vendors_compatible(vendor_a, vendor_b)
+        and date_a
+        and date_a == date_b
+        and amt_a > 0
+        and amt_a == amt_b
+        and curr_a == curr_b
+    ):
+        return True
+    return False
+
+
+def _combine_short_notes(note_a: str, note_b: str) -> str:
+    parts: list[str] = []
+    for raw in (note_a, note_b):
+        cleaned = str(raw or "").strip()
+        if not cleaned:
+            continue
+        if cleaned.lower() not in {p.lower() for p in parts}:
+            parts.append(cleaned)
+    combined = " | ".join(parts)
+    if len(combined) > 220:
+        return combined[:217].rstrip() + "..."
+    return combined
+
+
+def _normalize_additional_files(record: dict[str, Any]) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    seen: set[str] = {str(record.get("file_id", "")).strip()}
+    for entry in record.get("additional_files") or []:
+        if not isinstance(entry, dict):
+            continue
+        fid = str(entry.get("file_id", "")).strip()
+        if not fid or fid in seen:
+            continue
+        seen.add(fid)
+        items.append(
+            {
+                "file_id": fid,
+                "file_name": str(entry.get("file_name", fid)),
+                "web_view_link": str(entry.get("web_view_link", "")),
+                "version_signature": str(entry.get("version_signature", "")),
+            }
+        )
+    return items
+
+
+def merge_invoice_records(primary: dict[str, Any], secondary: dict[str, Any]) -> dict[str, Any]:
+    """Consolidate two records of the same invoice without double-counting amounts."""
+    merged = dict(primary)
+    primary_id = str(primary.get("file_id", "")).strip()
+
+    # Prefer richer/non-empty string metadata
+    for field_name in ("vendor", "invoice_number", "responsible_person", "payment_method"):
+        val_p = str(primary.get(field_name, "") or "").strip()
+        val_s = str(secondary.get(field_name, "") or "").strip()
+        if not val_p and val_s:
+            merged[field_name] = val_s
+        elif val_p and val_s and len(val_s) > len(val_p) and field_name in {"vendor", "payment_method"}:
+            merged[field_name] = val_s
+
+    # Prefer full YYYY-MM-DD date if one is missing or shorter
+    date_p = str(primary.get("invoice_date", "") or "").strip()
+    date_s = str(secondary.get("invoice_date", "") or "").strip()
+    if not date_p and date_s:
+        merged["invoice_date"] = date_s
+    elif len(date_s) == 10 and len(date_p) != 10:
+        merged["invoice_date"] = date_s
+
+    # Prefer more descriptive concept
+    concept_p = str(primary.get("concept", "") or "").strip()
+    concept_s = str(secondary.get("concept", "") or "").strip()
+    if not concept_p and concept_s:
+        merged["concept"] = concept_s
+    elif concept_s and len(concept_s) > len(concept_p) + 6:
+        merged["concept"] = concept_s
+
+    # Never sum totals across screenshots of the same invoice
+    amt_p = round(max(0.0, float(primary.get("total_amount", 0.0) or 0.0)), 2)
+    amt_s = round(max(0.0, float(secondary.get("total_amount", 0.0) or 0.0)), 2)
+    curr_p = str(primary.get("currency", "USD") or "USD").strip().upper()
+    curr_s = str(secondary.get("currency", "USD") or "USD").strip().upper()
+    if amt_p <= 0.0 and amt_s > 0.0:
+        merged["total_amount"] = amt_s
+        merged["currency"] = curr_s
+        merged["usd_equivalent"] = round(max(0.0, float(secondary.get("usd_equivalent", 0.0) or 0.0)), 2)
+        if curr_s == "USD" and merged["usd_equivalent"] == 0.0:
+            merged["usd_equivalent"] = amt_s
+    else:
+        usd_p = round(max(0.0, float(primary.get("usd_equivalent", 0.0) or 0.0)), 2)
+        usd_s = round(max(0.0, float(secondary.get("usd_equivalent", 0.0) or 0.0)), 2)
+        if usd_p <= 0.0 and usd_s > 0.0 and curr_p == curr_s:
+            merged["usd_equivalent"] = usd_s
+        elif curr_p == "USD" and amt_p > 0.0 and usd_p == 0.0:
+            merged["usd_equivalent"] = amt_p
+
+    for num_field in ("subtotal", "tax_amount"):
+        np_val = round(max(0.0, float(primary.get(num_field, 0.0) or 0.0)), 2)
+        ns_val = round(max(0.0, float(secondary.get(num_field, 0.0) or 0.0)), 2)
+        if np_val <= 0.0 and ns_val > 0.0:
+            merged[num_field] = ns_val
+
+    type_p = str(primary.get("billing_type", "OTRO") or "OTRO").upper()
+    type_s = str(secondary.get("billing_type", "OTRO") or "OTRO").upper()
+    if type_p == "OTRO" and type_s != "OTRO":
+        merged["billing_type"] = type_s
+
+    conf_p = str(primary.get("confidence", "MEDIA") or "MEDIA").upper()
+    conf_s = str(secondary.get("confidence", "MEDIA") or "MEDIA").upper()
+    best_conf = conf_p if _CONFIDENCE_RANK.get(conf_p, 2) >= _CONFIDENCE_RANK.get(conf_s, 2) else conf_s
+    if (
+        merged.get("vendor")
+        and merged.get("invoice_date")
+        and float(merged.get("total_amount", 0.0) or 0.0) > 0
+        and (merged.get("invoice_number") or merged.get("payment_method"))
+    ):
+        best_conf = "ALTA"
+    merged["confidence"] = best_conf
+
+    # Merge additional_files without duplicates
+    extra_files = _normalize_additional_files(primary)
+    seen_ids = {primary_id, *(f["file_id"] for f in extra_files)}
+    candidates = [
+        {
+            "file_id": str(secondary.get("file_id", "")).strip(),
+            "file_name": str(secondary.get("file_name", secondary.get("file_id", ""))),
+            "web_view_link": str(secondary.get("web_view_link", "")),
+            "version_signature": str(secondary.get("version_signature", "")),
+        },
+        *_normalize_additional_files(secondary),
+    ]
+    for cand in candidates:
+        fid = cand["file_id"]
+        if fid and fid not in seen_ids:
+            seen_ids.add(fid)
+            extra_files.append(cand)
+    merged["additional_files"] = extra_files
+
+    # Preserve telegram_messages mapping
+    tg_msgs: dict[str, int] = {}
+    for src in (primary.get("telegram_messages"), secondary.get("telegram_messages")):
+        if isinstance(src, dict):
+            for k, v in src.items():
+                try:
+                    tg_msgs[str(k)] = int(v)
+                except (TypeError, ValueError):
+                    continue
+    if tg_msgs:
+        merged["telegram_messages"] = tg_msgs
+
+    merged["notes"] = _combine_short_notes(
+        str(primary.get("notes", "")),
+        str(secondary.get("notes", "")),
+    )
+    if not merged.get("web_view_link") and secondary.get("web_view_link"):
+        merged["web_view_link"] = str(secondary["web_view_link"])
+    if not merged.get("category_reasoning") and secondary.get("category_reasoning"):
+        merged["category_reasoning"] = str(secondary["category_reasoning"])
+    if str(primary.get("status", "")).upper() == "CONFIRMED" or str(secondary.get("status", "")).upper() == "CONFIRMED":
+        merged["status"] = "CONFIRMED"
+
+    merged["updated_at"] = datetime.now(timezone.utc).isoformat()
+    return merged
+
+
+def format_invoice_upload_filename(
+    *,
+    original_name: str,
+    vendor: str = "",
+    invoice_date: str = "",
+    total_amount: float = 0.0,
+    currency: str = "USD",
+    part_index: int | None = None,
+    total_parts: int = 1,
+    fallback_ext: str = ".jpg",
+) -> str:
+    """Build a clean, readable Drive filename for an invoice uploaded via Telegram."""
+    orig = Path(original_name or "").name
+    ext = Path(orig).suffix.lower() or fallback_ext
+
+    safe_vendor = re.sub(r"[^A-Za-z0-9]+", "_", _normalize_match_text(vendor)).strip("_")[:32]
+    safe_date = invoice_date.strip() if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", invoice_date.strip()) else ""
+    amt_part = f"{total_amount:.2f}{currency.upper()}" if total_amount > 0 else ""
+
+    stem_parts = [p for p in (safe_date, safe_vendor, amt_part) if p]
+    if not stem_parts:
+        clean_orig = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(orig).stem).strip("_")
+        stem_parts = [clean_orig[:48] or "factura"]
+
+    if total_parts > 1 and part_index is not None:
+        stem_parts.append(f"p{part_index + 1}")
+
+    return "_".join(stem_parts) + ext
 
 
 # ---------------------------------------------------------------------------
@@ -179,11 +505,152 @@ def set_invoice_status(
 def get_invoice_record(
     file_id: str,
     state_path: Path | str | None = None,
+    *,
+    follow_merged: bool = False,
 ) -> dict[str, Any] | None:
     """Return a stored invoice record by Drive `file_id`, or None."""
     state = load_state(state_path)
-    rec = state.get("invoices", {}).get(str(file_id))
-    return dict(rec) if isinstance(rec, dict) else None
+    invoices = state.get("invoices", {})
+    rec = invoices.get(str(file_id))
+    if not isinstance(rec, dict):
+        return None
+    if follow_merged and str(rec.get("status", "")).upper() == "MERGED_INTO":
+        target_id = str(rec.get("merged_into", "")).strip()
+        target = invoices.get(target_id) if target_id else None
+        if isinstance(target, dict):
+            return dict(target)
+    return dict(rec)
+
+
+def link_merged_invoice(
+    primary_id: str,
+    secondary_file_meta: dict[str, Any],
+    secondary_record: dict[str, Any] | None = None,
+    *,
+    merge_reason: str = "",
+    state_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Merge a secondary/continuation file into an existing invoice and mark it `MERGED_INTO`."""
+    path = _get_state_path(state_path)
+    sec_id = str(secondary_file_meta.get("id") or (secondary_record or {}).get("file_id", "")).strip()
+    if not sec_id or sec_id == str(primary_id).strip():
+        return get_invoice_record(primary_id, state_path)
+
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            state = _empty_state()
+        invoices = state.setdefault("invoices", {})
+        primary = invoices.get(str(primary_id))
+        if not isinstance(primary, dict):
+            return None
+        if str(primary.get("status", "")).upper() == "MERGED_INTO":
+            redirect = str(primary.get("merged_into", "")).strip()
+            if redirect and isinstance(invoices.get(redirect), dict):
+                primary_id = redirect
+                primary = invoices[redirect]
+
+        sec_payload = dict(secondary_record or {})
+        sec_payload.setdefault("file_id", sec_id)
+        sec_payload.setdefault("file_name", str(secondary_file_meta.get("name", sec_id)))
+        sec_payload.setdefault("web_view_link", str(secondary_file_meta.get("webViewLink", "")))
+        sec_payload.setdefault("version_signature", str(secondary_file_meta.get("version_signature", "")))
+
+        merged = merge_invoice_records(primary, sec_payload)
+        if merge_reason:
+            merged["last_merge_reason"] = merge_reason
+        invoices[str(primary_id)] = merged
+
+        # If secondary itself had additional_files, re-point those tombstones to primary_id
+        for extra in sec_payload.get("additional_files") or []:
+            if not isinstance(extra, dict):
+                continue
+            eid = str(extra.get("file_id", "")).strip()
+            if eid and eid in invoices and isinstance(invoices[eid], dict):
+                if str(invoices[eid].get("status", "")).upper() == "MERGED_INTO":
+                    invoices[eid]["merged_into"] = str(primary_id)
+                    invoices[eid]["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+        invoices[sec_id] = {
+            "file_id": sec_id,
+            "file_name": str(sec_payload.get("file_name", sec_id)),
+            "web_view_link": str(sec_payload.get("web_view_link", "")),
+            "version_signature": str(sec_payload.get("version_signature", "")),
+            "year": str(merged.get("year", sec_payload.get("year", ""))),
+            "month": str(merged.get("month", sec_payload.get("month", ""))),
+            "category_key": str(merged.get("category_key", sec_payload.get("category_key", ""))),
+            "category_name": str(merged.get("category_name", sec_payload.get("category_name", ""))),
+            "status": "MERGED_INTO",
+            "merged_into": str(primary_id),
+            "merge_reason": merge_reason,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _save_state_unlocked(state, path)
+        return dict(merged)
+
+
+def save_invoice_telegram_messages(
+    file_id: str,
+    chat_messages: dict[int | str, int],
+    state_path: Path | str | None = None,
+) -> None:
+    """Persist Telegram `(chat_id -> message_id)` mappings on an invoice record."""
+    if not chat_messages:
+        return
+    path = _get_state_path(state_path)
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            state = _empty_state()
+        rec = state.get("invoices", {}).get(str(file_id))
+        if not isinstance(rec, dict):
+            return
+        tg_msgs = dict(rec.get("telegram_messages") or {})
+        for cid, mid in chat_messages.items():
+            try:
+                tg_msgs[str(cid)] = int(mid)
+            except (TypeError, ValueError):
+                continue
+        rec["telegram_messages"] = tg_msgs
+        rec["updated_at"] = datetime.now(timezone.utc).isoformat()
+        state["invoices"][str(file_id)] = rec
+        _save_state_unlocked(state, path)
+
+
+def reconcile_exact_duplicate_invoices(
+    year_str: str,
+    month_str: str,
+    state_path: Path | str | None = None,
+) -> list[tuple[str, str]]:
+    """Merge any active invoices in `YYYY/MM` that are exact deterministic duplicates."""
+    active = get_month_invoices(year_str, month_str, include_ignored=False, state_path=state_path)
+    merged_pairs: list[tuple[str, str]] = []
+    merged_away: set[str] = set()
+
+    for i, rec_a in enumerate(active):
+        id_a = str(rec_a.get("file_id", ""))
+        if not id_a or id_a in merged_away:
+            continue
+        current_a = rec_a
+        for rec_b in active[i + 1 :]:
+            id_b = str(rec_b.get("file_id", ""))
+            if not id_b or id_b in merged_away:
+                continue
+            if invoices_are_exact_duplicates(current_a, rec_b):
+                updated = link_merged_invoice(
+                    id_a,
+                    {"id": id_b, "name": rec_b.get("file_name", id_b)},
+                    rec_b,
+                    merge_reason="Duplicado exacto consolidado automáticamente.",
+                    state_path=state_path,
+                )
+                if updated is not None:
+                    current_a = updated
+                    merged_away.add(id_b)
+                    merged_pairs.append((id_a, id_b))
+    return merged_pairs
 
 
 def get_month_invoices(
@@ -206,7 +673,9 @@ def get_month_invoices(
         if str(rec.get("month", "")).strip().zfill(2) != target_month:
             continue
         status = str(rec.get("status", "")).upper()
-        if not include_ignored and status in {"IGNORED", "NON_INVOICE"}:
+        if status == "MERGED_INTO":
+            continue
+        if not include_ignored and status in _NON_ACTIVE_INVOICE_STATUSES:
             continue
         items.append(dict(rec))
     items.sort(
@@ -578,7 +1047,7 @@ def list_month_pending_invoices(
             if isinstance(rec, dict):
                 status = str(rec.get("status", "")).upper()
                 prev_sig = str(rec.get("version_signature", ""))
-                if status in {"ANALYZED", "CONFIRMED", "IGNORED", "NON_INVOICE"} and (
+                if status in _SKIP_SCAN_INVOICE_STATUSES and (
                     not prev_sig or prev_sig == fmeta["version_signature"]
                 ):
                     continue
@@ -1041,3 +1510,112 @@ def collect_previous_month_expense_report(
     except Exception as exc:
         logger.debug("No se pudo leer informe de gastos del mes anterior: %s", exc)
         return None
+
+
+def move_drive_file_to_folder(
+    file_id: str,
+    target_folder_id: str,
+    credentials_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Move a Google Drive file from its current parent(s) into `target_folder_id`."""
+    try:
+        service = _get_drive_client(credentials_path)
+        meta = _execute_with_retry(
+            service.files().get(
+                fileId=file_id,
+                fields="id, name, parents, webViewLink",
+                supportsAllDrives=True,
+            ),
+            f"get_file_parents({file_id})",
+        )
+        old_parents = [str(p) for p in (meta.get("parents") or []) if str(p) != target_folder_id]
+        kwargs: dict[str, Any] = {
+            "fileId": file_id,
+            "addParents": target_folder_id,
+            "fields": "id, name, parents, webViewLink",
+            "supportsAllDrives": True,
+        }
+        if old_parents:
+            kwargs["removeParents"] = ",".join(old_parents)
+        updated = _execute_with_retry(
+            service.files().update(**kwargs),
+            f"move_drive_file_to_folder({file_id}->{target_folder_id})",
+        )
+        logger.info("Factura movida en Drive: %s -> carpeta %s", file_id, target_folder_id)
+        return dict(updated)
+    except HttpError as exc:
+        raise DriveServiceError(
+            f"Error moviendo archivo '{file_id}' a carpeta '{target_folder_id}': {exc}"
+        ) from exc
+
+
+def update_invoice_category_in_drive_and_state(
+    file_id: str,
+    new_category_key: str,
+    *,
+    root_folder_id: str,
+    credentials_path: Path | str | None = None,
+    state_path: Path | str | None = None,
+    changed_by: str = "",
+) -> dict[str, Any]:
+    """Move an invoice (and any merged secondary files) to another billing category folder."""
+    if new_category_key not in CATEGORY_NAME_BY_KEY:
+        raise DriveServiceError(f"Categoría de facturación desconocida: '{new_category_key}'")
+
+    rec = get_invoice_record(file_id, state_path, follow_merged=True)
+    if rec is None:
+        raise DriveServiceError(f"Factura no encontrada en el estado local: '{file_id}'")
+
+    primary_id = str(rec["file_id"])
+    year_str = str(rec.get("year", "")).strip()
+    month_str = str(rec.get("month", "")).strip().zfill(2)
+    new_cat_name = CATEGORY_NAME_BY_KEY[new_category_key]
+
+    structure = ensure_month_billing_structure(
+        root_folder_id=root_folder_id,
+        year_str=year_str,
+        month_str=month_str,
+        credentials_path=credentials_path,
+        create_if_missing=True,
+    )
+    if structure is None or new_category_key not in structure.category_folders:
+        raise DriveServiceError(
+            f"No se pudo resolver la carpeta '{new_cat_name}' en {year_str}/{month_str}/Finanzas."
+        )
+    target_folder_id = structure.category_folders[new_category_key].folder_id
+
+    ids_to_move = [primary_id]
+    for extra in rec.get("additional_files") or []:
+        if isinstance(extra, dict):
+            eid = str(extra.get("file_id", "")).strip()
+            if eid and eid not in ids_to_move:
+                ids_to_move.append(eid)
+
+    for fid in ids_to_move:
+        move_drive_file_to_folder(fid, target_folder_id, credentials_path=credentials_path)
+
+    path = _get_state_path(state_path)
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            state = _empty_state()
+        invoices = state.setdefault("invoices", {})
+        current = dict(invoices.get(primary_id) or rec)
+        current["category_key"] = new_category_key
+        current["category_name"] = new_cat_name
+        current["category_source"] = "MANUAL"
+        current["category_reasoning"] = (
+            f"Movida manualmente por {changed_by}." if changed_by else "Movida manualmente."
+        )
+        current["updated_at"] = datetime.now(timezone.utc).isoformat()
+        invoices[primary_id] = current
+
+        for eid in ids_to_move[1:]:
+            if eid in invoices and isinstance(invoices[eid], dict):
+                invoices[eid]["category_key"] = new_category_key
+                invoices[eid]["category_name"] = new_cat_name
+                invoices[eid]["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+        _save_state_unlocked(state, path)
+        return current

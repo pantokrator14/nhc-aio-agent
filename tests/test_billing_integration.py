@@ -484,6 +484,543 @@ class TestBillingBotIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated["vendor"], "OpenAI")
         self.assertEqual(len(changes), 2)
 
+    def test_resolve_category_from_text_and_exact_duplicates(self) -> None:
+        self.assertEqual(
+            billing_service.resolve_category_from_text("factura infraestructura"),
+            ("infraestructura_ia", "01. Infraestructura e IA"),
+        )
+        self.assertEqual(
+            billing_service.resolve_category_from_text("02. Diseño y Edición"),
+            ("diseno_edicion", "02. Diseño y Edición"),
+        )
+        self.assertEqual(
+            billing_service.resolve_category_from_text("compra de equipos"),
+            ("compra_equipos", "06. Compra de Equipos"),
+        )
+        self.assertEqual(
+            billing_service.resolve_category_from_text("pautas"),
+            ("pautas_marketing", "03. Pautas y Marketing"),
+        )
+        self.assertEqual(
+            billing_service.resolve_category_from_text("cat 5"),
+            ("honorarios_profesionales", "05. Honorarios Profesionales"),
+        )
+        # Must NOT false-match substring 'ia' or brand names like 'Google AI'
+        self.assertIsNone(billing_service.resolve_category_from_text("semana pasada"))
+        self.assertIsNone(billing_service.resolve_category_from_text("guía del día"))
+        self.assertIsNone(billing_service.resolve_category_from_text("otros comentarios"))
+        self.assertIsNone(billing_service.resolve_category_from_text("factura google ai"))
+
+        # Exact duplicate detection
+        a = {
+            "vendor": "Google AI",
+            "invoice_date": "2026-12-05",
+            "total_amount": 19.99,
+            "currency": "USD",
+            "invoice_number": "GPA.3311-2244",
+        }
+        b = {
+            "vendor": "Google One",
+            "invoice_date": "2026-12-05",
+            "total_amount": 19.99,
+            "currency": "USD",
+            "invoice_number": "GPA.3311-2244",
+        }
+        c_diff_num = {
+            "vendor": "Google AI",
+            "invoice_date": "2026-12-05",
+            "total_amount": 19.99,
+            "currency": "USD",
+            "invoice_number": "GPA.9999-8888",
+        }
+        self.assertTrue(billing_service.invoices_are_exact_duplicates(a, b))
+        self.assertFalse(billing_service.invoices_are_exact_duplicates(a, c_diff_num))
+
+    def test_merge_split_google_ai_screenshots_and_skip_tombstone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            shot1 = {
+                "file_id": "gai_1",
+                "file_name": "google_ai_top.jpg",
+                "web_view_link": "https://drive.google.com/file/d/gai_1/view",
+                "version_signature": "sig1",
+                "year": "2026",
+                "month": "12",
+                "category_key": "infraestructura_ia",
+                "category_name": "01. Infraestructura e IA",
+                "status": "ANALYZED",
+                "vendor": "Google AI",
+                "invoice_date": "2026-12-05",
+                "concept": "Suscripción Google AI Pro",
+                "total_amount": 19.99,
+                "currency": "USD",
+                "usd_equivalent": 19.99,
+                "invoice_number": "",
+                "payment_method": "",
+                "confidence": "MEDIA",
+                "telegram_messages": {"9103106613": 555},
+            }
+            shot2_meta = {
+                "id": "gai_2",
+                "name": "google_ai_bottom.jpg",
+                "webViewLink": "https://drive.google.com/file/d/gai_2/view",
+                "version_signature": "sig2",
+            }
+            shot2 = {
+                "vendor": "Google AI",
+                "invoice_date": "",
+                "total_amount": 0.0,
+                "currency": "USD",
+                "invoice_number": "GPA.3311-2244-5566",
+                "payment_method": "Visa •••• 4242",
+                "confidence": "MEDIA",
+            }
+            billing_service.save_invoice_record("gai_1", shot1, state_path=state_path)
+            merged = billing_service.link_merged_invoice(
+                "gai_1",
+                shot2_meta,
+                shot2,
+                merge_reason="Segunda captura de Google AI con ID y tarjeta.",
+                state_path=state_path,
+            )
+            assert merged is not None
+            self.assertEqual(merged["total_amount"], 19.99)
+            self.assertEqual(merged["invoice_date"], "2026-12-05")
+            self.assertEqual(merged["invoice_number"], "GPA.3311-2244-5566")
+            self.assertEqual(merged["payment_method"], "Visa •••• 4242")
+            self.assertEqual(merged["confidence"], "ALTA")
+            self.assertEqual(len(merged["additional_files"]), 1)
+            self.assertEqual(merged["additional_files"][0]["file_id"], "gai_2")
+
+            # Active month list returns ONLY ONE invoice (not double-counted!)
+            active = billing_service.get_month_invoices("2026", "12", state_path=state_path)
+            self.assertEqual(len(active), 1)
+            summary = billing_gemini.compute_month_expense_summary("2026/12", active)
+            self.assertEqual(summary.total_usd, 19.99)
+            self.assertEqual(summary.total_invoices, 1)
+
+            # Tombstone is skipped by Drive scan
+            struct = billing_service.BillingMonthStructure(
+                year_str="2026",
+                month_str="12",
+                month_folder_id="m_12",
+                finance_folder_id="fin_12",
+                created_month=False,
+                created_finance=False,
+                created_categories=(),
+                category_folders={
+                    "infraestructura_ia": billing_service.CategoryFolderInfo(
+                        key="infraestructura_ia",
+                        canonical_name="01. Infraestructura e IA",
+                        drive_name="01. Infraestructura e IA",
+                        folder_id="cat_ia",
+                    )
+                },
+            )
+            drive_files = [
+                {"id": "gai_1", "name": "google_ai_top.jpg", "category_key": "infraestructura_ia", "category_name": "01. Infraestructura e IA", "version_signature": "sig1"},
+                {"id": "gai_2", "name": "google_ai_bottom.jpg", "category_key": "infraestructura_ia", "category_name": "01. Infraestructura e IA", "version_signature": "sig2"},
+            ]
+            with patch.object(billing_service, "list_category_invoices", return_value=drive_files):
+                pending, total = billing_service.list_month_pending_invoices(struct, state_path=state_path)
+            self.assertEqual(total, 2)
+            self.assertEqual(pending, [])
+
+            # follow_merged resolves secondary ID to primary
+            resolved = billing_service.get_invoice_record("gai_2", state_path=state_path, follow_merged=True)
+            assert resolved is not None
+            self.assertEqual(resolved["file_id"], "gai_1")
+
+    def test_reconcile_exact_duplicate_invoices_merges_existing_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            billing_service.save_invoice_record(
+                "d1",
+                {
+                    "file_name": "p1.jpg",
+                    "year": "2026",
+                    "month": "12",
+                    "category_key": "infraestructura_ia",
+                    "category_name": "01. Infraestructura e IA",
+                    "status": "ANALYZED",
+                    "vendor": "Google AI",
+                    "invoice_date": "2026-12-05",
+                    "total_amount": 19.99,
+                    "currency": "USD",
+                    "invoice_number": "",
+                },
+                state_path=state_path,
+            )
+            billing_service.save_invoice_record(
+                "d2",
+                {
+                    "file_name": "p2.jpg",
+                    "year": "2026",
+                    "month": "12",
+                    "category_key": "infraestructura_ia",
+                    "category_name": "01. Infraestructura e IA",
+                    "status": "ANALYZED",
+                    "vendor": "Google AI",
+                    "invoice_date": "2026-12-05",
+                    "total_amount": 19.99,
+                    "currency": "USD",
+                    "invoice_number": "GPA.1111-2222",
+                    "payment_method": "Visa •••• 4242",
+                },
+                state_path=state_path,
+            )
+            pairs = billing_service.reconcile_exact_duplicate_invoices("2026", "12", state_path=state_path)
+            self.assertEqual(pairs, [("d1", "d2")])
+            active = billing_service.get_month_invoices("2026", "12", state_path=state_path)
+            self.assertEqual(len(active), 1)
+            self.assertEqual(active[0]["total_amount"], 19.99)
+            self.assertEqual(active[0]["invoice_number"], "GPA.1111-2222")
+
+    async def test_telegram_invoice_album_groups_screenshots_auto_categorizes_and_moves(self) -> None:
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bot_ctrl, mock_tg_bot = _make_bot(tmp)
+            bot_ctrl.capture_batch_delay_seconds = 0.02
+            bot_ctrl._get_reference_now = lambda: datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+
+            struct = billing_service.BillingMonthStructure(
+                year_str="2026",
+                month_str="12",
+                month_folder_id="m_12",
+                finance_folder_id="fin_12",
+                created_month=False,
+                created_finance=False,
+                created_categories=(),
+                category_folders={
+                    key: billing_service.CategoryFolderInfo(
+                        key=key,
+                        canonical_name=name,
+                        drive_name=name,
+                        folder_id=f"folder_{key}",
+                    )
+                    for key, name in billing_service.BILLING_CATEGORIES
+                },
+            )
+
+            async def _fake_get_file(fid: str):
+                f = MagicMock()
+                f.download_as_bytearray = AsyncMock(return_value=bytearray(f"img-{fid}".encode()))
+                return f
+
+            mock_tg_bot.get_file = AsyncMock(side_effect=_fake_get_file)
+            mock_tg_bot.edit_message_text = AsyncMock()
+            status_msg = MagicMock()
+            status_msg.message_id = 777
+            status_msg.edit_text = AsyncMock()
+
+            def _make_photo_upd(fid: str, caption: str = "", mg_id: str = "alb_gai"):
+                msg = MagicMock()
+                msg.photo = [SimpleNamespace(file_id=fid)]
+                msg.document = None
+                msg.caption = caption
+                msg.media_group_id = mg_id
+                msg.reply_text = AsyncMock(return_value=status_msg)
+                return SimpleNamespace(
+                    effective_chat=SimpleNamespace(id=9103106613),
+                    effective_user=SimpleNamespace(id=9103106613, username="j_adamm28"),
+                    effective_message=msg,
+                ), msg
+
+            ctx = SimpleNamespace(bot=mock_tg_bot)
+            # Caption says only "factura" (no category) so AI detects category + reasoning!
+            upd1, msg1 = _make_photo_upd("shot_top", caption="factura google ai")
+            upd2, msg2 = _make_photo_upd("shot_bot", caption="")
+
+            batch_result = billing_gemini.BatchInvoiceExtraction(
+                invoices=[
+                    billing_gemini.GroupedInvoiceItem(
+                        is_valid_invoice=True,
+                        vendor="Google AI",
+                        invoice_date="2026-12-05",
+                        concept="Google AI Pro",
+                        total_amount=19.99,
+                        currency="USD",
+                        usd_equivalent=19.99,
+                        invoice_number="GPA.3311-2244",
+                        payment_method="Visa •••• 4242",
+                        billing_type="SUSCRIPCIÓN",
+                        confidence="ALTA",
+                        suggested_category_key="infraestructura_ia",
+                        category_reasoning="Suscripción de IA de Google.",
+                        file_indices=[0, 1],
+                    )
+                ],
+                non_invoice_indices=[],
+            )
+            upload_counter = {"n": 0}
+
+            def _fake_upload(_local, parent_id, fname, _mime, _creds):
+                upload_counter["n"] += 1
+                fid = f"drive_gai_{upload_counter['n']}_12345678901234567890123"
+                return {
+                    "id": fid,
+                    "name": fname,
+                    "mimeType": "image/jpeg",
+                    "size": "1024",
+                    "parent_id": parent_id,
+                }
+
+            with patch("billing_bot.ensure_month_billing_structure", return_value=struct), patch(
+                "billing_bot.analyze_invoice_batch", return_value=batch_result
+            ) as mock_batch_ai, patch(
+                "billing_bot.upload_file_to_drive", side_effect=_fake_upload
+            ) as mock_upload, patch.object(
+                bot_ctrl, "generate_and_save_monthly_expense_report", new=AsyncMock()
+            ):
+                await bot_ctrl.handle_admin_media_capture(upd1, ctx)
+                await bot_ctrl.handle_admin_media_capture(upd2, ctx)
+                self.assertEqual(msg1.reply_text.await_count, 1)
+                self.assertEqual(msg2.reply_text.await_count, 0)
+                batch = bot_ctrl._get_invoice_batches().get(9103106613)
+                if batch is not None and batch.flush_task is not None:
+                    await batch.flush_task
+
+            # Single Gemini call analyzing BOTH screenshots together!
+            self.assertEqual(mock_batch_ai.call_count, 1)
+            self.assertEqual(len(mock_batch_ai.call_args.kwargs["items"]), 2)
+            # Both files uploaded to AI-detected folder `folder_infraestructura_ia`
+            self.assertEqual(mock_upload.call_count, 2)
+            self.assertEqual(mock_upload.call_args_list[0].args[1], "folder_infraestructura_ia")
+            self.assertEqual(mock_upload.call_args_list[1].args[1], "folder_infraestructura_ia")
+            # State holds ONLY 1 consolidated invoice worth $19.99
+            active = billing_service.get_month_invoices("2026", "12", state_path=bot_ctrl.settings.state_file_path)
+            self.assertEqual(len(active), 1)
+            self.assertEqual(active[0]["total_amount"], 19.99)
+            self.assertEqual(active[0]["invoice_number"], "GPA.3311-2244")
+            self.assertEqual(active[0]["payment_method"], "Visa •••• 4242")
+            self.assertEqual(len(active[0]["additional_files"]), 1)
+            # Status message was edited IN PLACE (zero extra new messages!)
+            self.assertEqual(mock_tg_bot.send_message.await_count, 0)
+            final_html = status_msg.edit_text.call_args_list[-1].args[0]
+            self.assertIn("2 capturas consolidadas", final_html)
+            self.assertIn("(IA)", final_html)
+            self.assertIn("Suscripción de IA de Google.", final_html)
+
+            # Verify category picker callback_data lengths stay <= 64 bytes even with long Drive IDs
+            primary_id = active[0]["file_id"]
+            picker = bot_ctrl._build_category_picker_keyboard(primary_id, "infraestructura_ia")
+            for row in picker.inline_keyboard:
+                for btn in row:
+                    self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
+
+            # Open category picker in place
+            query_menu = MagicMock()
+            query_menu.data = f"inv_catmenu:{primary_id}"
+            query_menu.answer = AsyncMock()
+            query_menu.edit_message_reply_markup = AsyncMock()
+            await bot_ctrl.handle_callback(
+                SimpleNamespace(
+                    effective_chat=SimpleNamespace(id=9103106613),
+                    effective_user=SimpleNamespace(id=9103106613, username="j_adamm28"),
+                    callback_query=query_menu,
+                ),
+                SimpleNamespace(),
+            )
+            query_menu.edit_message_reply_markup.assert_awaited_once()
+
+            # Select category index 5 (`compra_equipos`) -> moves BOTH files in Drive & edits card in place!
+            query_set = MagicMock()
+            query_set.data = f"inv_setcat:5|{primary_id}"
+            query_set.answer = AsyncMock()
+            query_set.edit_message_text = AsyncMock()
+            with patch(
+                "billing_service.ensure_month_billing_structure", return_value=struct
+            ), patch(
+                "billing_service.move_drive_file_to_folder", return_value={}
+            ) as mock_move, patch.object(
+                bot_ctrl, "generate_and_save_monthly_expense_report", new=AsyncMock()
+            ):
+                await bot_ctrl.handle_callback(
+                    SimpleNamespace(
+                        effective_chat=SimpleNamespace(id=9103106613),
+                        effective_user=SimpleNamespace(id=9103106613, username="j_adamm28"),
+                        callback_query=query_set,
+                    ),
+                    SimpleNamespace(),
+                )
+            self.assertEqual(mock_move.call_count, 2)
+            self.assertEqual(mock_move.call_args_list[0].args[1], "folder_compra_equipos")
+            self.assertEqual(mock_move.call_args_list[1].args[1], "folder_compra_equipos")
+            updated = billing_service.get_invoice_record(primary_id, bot_ctrl.settings.state_file_path)
+            self.assertEqual(updated["category_key"], "compra_equipos")
+            self.assertIn("06. Compra de Equipos", query_set.edit_message_text.call_args.kwargs["text"])
+
+    async def test_telegram_invoice_caption_category_forces_folder_without_ai_override(self) -> None:
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bot_ctrl, mock_tg_bot = _make_bot(tmp)
+            bot_ctrl.capture_batch_delay_seconds = 0.02
+            bot_ctrl._get_reference_now = lambda: datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+            struct = billing_service.BillingMonthStructure(
+                year_str="2026",
+                month_str="12",
+                month_folder_id="m_12",
+                finance_folder_id="fin_12",
+                created_month=False,
+                created_finance=False,
+                created_categories=(),
+                category_folders={
+                    key: billing_service.CategoryFolderInfo(
+                        key=key,
+                        canonical_name=name,
+                        drive_name=name,
+                        folder_id=f"folder_{key}",
+                    )
+                    for key, name in billing_service.BILLING_CATEGORIES
+                },
+            )
+            f_mock = MagicMock()
+            f_mock.download_as_bytearray = AsyncMock(return_value=bytearray(b"%PDF-1.4"))
+            mock_tg_bot.get_file = AsyncMock(return_value=f_mock)
+            status_msg = MagicMock()
+            status_msg.message_id = 888
+            status_msg.edit_text = AsyncMock()
+            msg = MagicMock()
+            msg.document = SimpleNamespace(
+                file_id="pdf_1",
+                file_name="recibo.pdf",
+                mime_type="application/pdf",
+                file_unique_id="u1",
+            )
+            msg.caption = "Diseño y Edición"
+            msg.media_group_id = None
+            msg.reply_text = AsyncMock(return_value=status_msg)
+
+            batch_result = billing_gemini.BatchInvoiceExtraction(
+                invoices=[
+                    billing_gemini.GroupedInvoiceItem(
+                        is_valid_invoice=True,
+                        vendor="Canva",
+                        invoice_date="2026-12-10",
+                        concept="Canva Pro",
+                        total_amount=14.99,
+                        currency="USD",
+                        usd_equivalent=14.99,
+                        suggested_category_key="operaciones_otros",
+                        file_indices=[0],
+                    )
+                ]
+            )
+            with patch("billing_bot.ensure_month_billing_structure", return_value=struct), patch(
+                "billing_bot.analyze_invoice_batch", return_value=batch_result
+            ), patch(
+                "billing_bot.upload_file_to_drive",
+                return_value={"id": "drv_pdf_1", "name": "recibo.pdf"},
+            ) as mock_upload, patch(
+                "billing_bot._extract_pdf_text", return_value="Canva Pro $14.99"
+            ), patch.object(
+                bot_ctrl, "generate_and_save_monthly_expense_report", new=AsyncMock()
+            ):
+                await bot_ctrl.handle_admin_invoice_document(
+                    SimpleNamespace(
+                        effective_chat=SimpleNamespace(id=9103106613),
+                        effective_user=SimpleNamespace(id=9103106613, username="j_adamm28"),
+                        effective_message=msg,
+                    ),
+                    SimpleNamespace(bot=mock_tg_bot),
+                )
+                batch = bot_ctrl._get_invoice_batches().get(9103106613)
+                if batch is not None and batch.flush_task is not None:
+                    await batch.flush_task
+
+            # User caption overrode AI suggestion!
+            self.assertEqual(mock_upload.call_args.args[1], "folder_diseno_edicion")
+            rec = billing_service.get_invoice_record("drv_pdf_1", bot_ctrl.settings.state_file_path)
+            self.assertEqual(rec["category_key"], "diseno_edicion")
+            self.assertEqual(rec["category_source"], "MANUAL")
+
+    async def test_drive_scan_merges_second_screenshot_and_edits_existing_card(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bot_ctrl, mock_tg_bot = _make_bot(tmp)
+            mock_tg_bot.edit_message_text = AsyncMock()
+            billing_service.save_invoice_record(
+                "gai_top",
+                {
+                    "file_id": "gai_top",
+                    "file_name": "google_ai_1.jpg",
+                    "year": "2026",
+                    "month": "12",
+                    "category_key": "infraestructura_ia",
+                    "category_name": "01. Infraestructura e IA",
+                    "status": "ANALYZED",
+                    "vendor": "Google AI",
+                    "invoice_date": "2026-12-05",
+                    "total_amount": 19.99,
+                    "currency": "USD",
+                    "usd_equivalent": 19.99,
+                    "telegram_messages": {"9103106613": 321},
+                },
+                state_path=bot_ctrl.settings.state_file_path,
+            )
+            struct = billing_service.BillingMonthStructure(
+                year_str="2026",
+                month_str="12",
+                month_folder_id="m_12",
+                finance_folder_id="fin_12",
+                created_month=False,
+                created_finance=False,
+                created_categories=(),
+                category_folders={
+                    "infraestructura_ia": billing_service.CategoryFolderInfo(
+                        key="infraestructura_ia",
+                        canonical_name="01. Infraestructura e IA",
+                        drive_name="01. Infraestructura e IA",
+                        folder_id="cat_ia",
+                    )
+                },
+            )
+            pending = [
+                {
+                    "id": "gai_bot",
+                    "name": "google_ai_2.jpg",
+                    "mimeType": "image/jpeg",
+                    "category_key": "infraestructura_ia",
+                    "category_name": "01. Infraestructura e IA",
+                    "version_signature": "s2",
+                    "webViewLink": "https://drive.google.com/file/d/gai_bot/view",
+                }
+            ]
+            extracted_bot = billing_gemini.ExtractedInvoice(
+                is_valid_invoice=True,
+                vendor="Google AI",
+                invoice_number="GPA.5555-6666",
+                payment_method="Visa •••• 1234",
+                total_amount=0.0,
+                currency="USD",
+                matches_existing_file_id="gai_top",
+                match_reason="Parte inferior de la misma factura.",
+            )
+            with patch("billing_bot.ensure_month_billing_structure", return_value=struct), patch(
+                "billing_bot.list_month_pending_invoices", return_value=(pending, 2)
+            ), patch(
+                "billing_bot.fetch_invoice_payload_for_ai", return_value=(None, "")
+            ), patch(
+                "billing_bot.analyze_invoice_file", return_value=extracted_bot
+            ), patch.object(
+                bot_ctrl, "generate_and_save_monthly_expense_report", new=AsyncMock()
+            ):
+                res = await bot_ctrl.process_billing_period(year_str="2026", month_str="12")
+
+            self.assertEqual(res["valid"], 0)
+            self.assertEqual(res["merged"], 1)
+            # Existing Telegram card was edited in place instead of spamming a new one
+            mock_tg_bot.edit_message_text.assert_awaited_once()
+            self.assertEqual(mock_tg_bot.send_message.await_count, 0)
+            edited_text = mock_tg_bot.edit_message_text.call_args.kwargs["text"]
+            self.assertIn("GPA.5555-6666", edited_text)
+            self.assertIn("Visa •••• 1234", edited_text)
+            self.assertIn("19.99 USD", edited_text)
+
 
 if __name__ == "__main__":
     unittest.main()
