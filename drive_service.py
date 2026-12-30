@@ -3462,23 +3462,32 @@ def parse_guidelines_entries(
     return entries
 
 
+def _normalize_snapshot_text(text: str) -> str:
+    """Normalize Google Docs export quirks (`\\n\\n\\n`, `\\xa0`, NFD accents, trailing spaces)."""
+    normalized = unicodedata.normalize("NFC", text or "")
+    normalized = normalized.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
+    cleaned_lines = [ln.rstrip() for ln in normalized.split("\n")]
+    collapsed = re.sub(r"\n{2,}", "\n\n", "\n".join(cleaned_lines))
+    return collapsed.strip()
+
+
 def _compute_snapshot_fingerprint(snap: dict[str, Any]) -> str:
     payload = {
         "header_key": snap.get("header_key", ""),
-        "fecha_raw": snap.get("fecha_raw", ""),
-        "horario_raw": snap.get("horario_raw", ""),
-        "ads_raw": snap.get("ads_raw", ""),
+        "fecha_raw": _normalize_snapshot_text(str(snap.get("fecha_raw", ""))),
+        "horario_raw": _normalize_snapshot_text(str(snap.get("horario_raw", ""))),
+        "ads_raw": _normalize_snapshot_text(str(snap.get("ads_raw", ""))),
         "promote_in_ads": bool(snap.get("promote_in_ads", False)),
         "ads_daily_budget_usd": float(snap.get("ads_daily_budget_usd", 0.0)),
         "ads_duration_days": int(snap.get("ads_duration_days", 0)),
-        "hook_title": snap.get("hook_title", ""),
-        "caption": snap.get("caption", ""),
-        "hashtags": snap.get("hashtags", ""),
+        "hook_title": _normalize_snapshot_text(str(snap.get("hook_title", ""))),
+        "caption": _normalize_snapshot_text(str(snap.get("caption", ""))),
+        "hashtags": " ".join(str(snap.get("hashtags", "")).split()),
         "has_keyword_cta": bool(snap.get("has_keyword_cta", False)),
         "keyword": snap.get("keyword", ""),
         "target_link": snap.get("target_link", ""),
-        "dm_message": snap.get("dm_message", ""),
-        "public_reply_text": snap.get("public_reply_text", ""),
+        "dm_message": _normalize_snapshot_text(str(snap.get("dm_message", ""))),
+        "public_reply_text": _normalize_snapshot_text(str(snap.get("public_reply_text", ""))),
         "is_marked_published": bool(snap.get("is_marked_published", False)),
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
@@ -3492,21 +3501,21 @@ def guideline_entry_snapshot(entry: GuidelineEntry) -> dict[str, Any]:
         "header": entry.header.strip(),
         "header_key": _normalize_match_text(header_clean),
         "short_title": entry.short_title.strip(),
-        "fecha_raw": entry.fecha_raw.strip(),
-        "horario_raw": entry.horario_raw.strip(),
+        "fecha_raw": _normalize_snapshot_text(entry.fecha_raw),
+        "horario_raw": _normalize_snapshot_text(entry.horario_raw),
         "scheduled_iso": entry.scheduled_dt.isoformat() if entry.scheduled_dt else "",
-        "ads_raw": entry.ads_raw.strip(),
+        "ads_raw": _normalize_snapshot_text(entry.ads_raw),
         "promote_in_ads": bool(entry.promote_in_ads),
         "ads_daily_budget_usd": float(entry.ads_daily_budget_usd),
         "ads_duration_days": int(entry.ads_duration_days),
-        "hook_title": entry.hook_title.strip(),
-        "caption": entry.caption.strip(),
+        "hook_title": _normalize_snapshot_text(entry.hook_title),
+        "caption": _normalize_snapshot_text(entry.caption),
         "hashtags": " ".join(entry.hashtags.split()),
         "has_keyword_cta": bool(entry.has_keyword_cta),
         "keyword": entry.keyword.strip().upper(),
         "target_link": entry.target_link.strip(),
-        "dm_message": entry.dm_message.strip(),
-        "public_reply_text": entry.public_reply_text.strip(),
+        "dm_message": _normalize_snapshot_text(entry.dm_message),
+        "public_reply_text": _normalize_snapshot_text(entry.public_reply_text),
         "is_marked_published": bool(entry.is_marked_published),
     }
     snap["fingerprint"] = _compute_snapshot_fingerprint(snap)
@@ -3532,11 +3541,17 @@ def diff_guideline_snapshots(
         != int(new_snap.get("ads_duration_days", 0))
     ):
         changed.append("Meta Ads")
-    if str(old_snap.get("hook_title", "")) != str(new_snap.get("hook_title", "")):
+    if _normalize_snapshot_text(str(old_snap.get("hook_title", ""))) != _normalize_snapshot_text(
+        str(new_snap.get("hook_title", ""))
+    ):
         changed.append("Título / Gancho")
-    if str(old_snap.get("caption", "")) != str(new_snap.get("caption", "")):
+    if _normalize_snapshot_text(str(old_snap.get("caption", ""))) != _normalize_snapshot_text(
+        str(new_snap.get("caption", ""))
+    ):
         changed.append("Caption")
-    if str(old_snap.get("hashtags", "")) != str(new_snap.get("hashtags", "")):
+    if " ".join(str(old_snap.get("hashtags", "")).split()) != " ".join(
+        str(new_snap.get("hashtags", "")).split()
+    ):
         changed.append("Hashtags")
     if (
         bool(old_snap.get("has_keyword_cta")) != bool(new_snap.get("has_keyword_cta"))
@@ -3544,9 +3559,13 @@ def diff_guideline_snapshots(
         or str(old_snap.get("target_link", "")) != str(new_snap.get("target_link", ""))
     ):
         changed.append("DM automático")
-    if str(old_snap.get("dm_message", "")) != str(new_snap.get("dm_message", "")):
+    if _normalize_snapshot_text(str(old_snap.get("dm_message", ""))) != _normalize_snapshot_text(
+        str(new_snap.get("dm_message", ""))
+    ):
         changed.append("Mensaje DM")
-    if str(old_snap.get("public_reply_text", "")) != str(new_snap.get("public_reply_text", "")):
+    if _normalize_snapshot_text(str(old_snap.get("public_reply_text", ""))) != _normalize_snapshot_text(
+        str(new_snap.get("public_reply_text", ""))
+    ):
         changed.append("Respuesta pública")
     if bool(old_snap.get("is_marked_published")) != bool(new_snap.get("is_marked_published")):
         changed.append("Estado [PUBLICADO]")

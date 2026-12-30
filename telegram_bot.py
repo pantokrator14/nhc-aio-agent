@@ -2869,6 +2869,22 @@ class NelHealthCoachBot(BillingBotMixin):
             except Exception as reseq_exc:
                 logger.debug("No se pudo resecuenciar orden cronológico tras aprobar: %s", reseq_exc)
 
+            # Always refresh snapshot from the actual exported Google Doc to prevent false manual-edit alerts.
+            try:
+                refreshed_text = get_guidelines_text(str(doc_meta["id"]), credentials_path=creds)
+                refreshed_entries = parse_guidelines_entries(
+                    refreshed_text,
+                    default_tz=self._get_reference_now().tzinfo,
+                )
+                if refreshed_entries:
+                    save_guideline_month_snapshot(
+                        month_folder_id,
+                        refreshed_entries,
+                        state_path=self.settings.state_file_path,
+                    )
+            except Exception as snap_refresh_exc:
+                logger.debug("No se pudo refrescar snapshot del Doc tras aprobar: %s", snap_refresh_exc)
+
         return doc_header, final_name
 
     async def handle_admin_text(

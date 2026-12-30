@@ -498,6 +498,11 @@ async def promote_instagram_post(
         if creative_resp.is_error:
             err_msg = _extract_meta_error(creative_resp)
             await _cleanup_empty_campaign(client, campaign_id, access_token)
+            if "1885183" in err_msg or "modo de desarrollo" in err_msg.lower() or "development mode" in err_msg.lower():
+                raise MetaAdsError(
+                    "La app de Meta en developers.facebook.com está en Modo de desarrollo (code=100, subcode=1885183). "
+                    "Cámbiala a modo Público/Live (App Settings → Basic → completa Privacy Policy URL/ícono → toggle Live) para crear anuncios."
+                )
             raise MetaAdsError(
                 f"Error creando AdCreative en Meta Ads (adset_id={adset_id}): {err_msg}"
             )

@@ -1206,6 +1206,62 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
             self.assertIn("Fecha: Viernes 01/01/2027", passed_lines)
             self.assertTrue(mock_append.call_args.kwargs["sort_chronologically"])
 
+    def test_diff_guideline_snapshots_ignores_google_docs_newline_and_unicode_quirks(self) -> None:
+        local_entry = drive_service.GuidelineEntry(
+            header="20. CERTIFICACIÓN - REEL",
+            post_category="MAIN",
+            short_title="CERTIFICACIÓN - REEL",
+            fecha_raw="Viernes 01/01/2027",
+            horario_raw="19:00 hrs",
+            scheduled_dt=None,
+            ads_raw="No",
+            promote_in_ads=False,
+            ads_daily_budget_usd=0.0,
+            ads_duration_days=0,
+            hook_title="Gancho",
+            caption="Párrafo uno.\n\nPárrafo dos.\n\nRecuerda, tu comida, tu mejor medicina.",
+            hashtags="#NelHealthCoach #Salud",
+            has_keyword_cta=False,
+            keyword="",
+            target_link="",
+            raw_block="",
+            dm_message="Hola\n\nGracias",
+            public_reply_text="Listo",
+            is_marked_published=False,
+        )
+        # Simulate Google Docs text/plain export: triple newlines, \xa0, trailing spaces, NFD accent
+        exported_entry = drive_service.GuidelineEntry(
+            header="20. CERTIFICACIO\u0301N - REEL",
+            post_category="MAIN",
+            short_title="CERTIFICACIO\u0301N - REEL",
+            fecha_raw="Viernes 01/01/2027",
+            horario_raw="19:00 hrs",
+            scheduled_dt=None,
+            ads_raw="No",
+            promote_in_ads=False,
+            ads_daily_budget_usd=0.0,
+            ads_duration_days=0,
+            hook_title="Gancho",
+            caption="Párrafo uno. \n\n\nPárrafo dos.\xa0\n\n\nRecuerda, tu comida, tu mejor medicina.",
+            hashtags="#NelHealthCoach   #Salud",
+            has_keyword_cta=False,
+            keyword="",
+            target_link="",
+            raw_block="",
+            dm_message="Hola\n\n\nGracias",
+            public_reply_text="Listo",
+            is_marked_published=False,
+        )
+        old_snap = drive_service.guideline_entry_snapshot(local_entry)
+        new_snap = drive_service.guideline_entry_snapshot(exported_entry)
+        self.assertEqual(drive_service.diff_guideline_snapshots(old_snap, new_snap), [])
+        self.assertEqual(old_snap["fingerprint"], new_snap["fingerprint"])
+
+        # Real edit MUST still be detected
+        edited_snap = dict(new_snap)
+        edited_snap["caption"] = "Texto realmente distinto."
+        self.assertEqual(drive_service.diff_guideline_snapshots(old_snap, edited_snap), ["Caption"])
+
 
 if __name__ == "__main__":
     unittest.main()
