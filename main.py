@@ -492,12 +492,6 @@ async def run_agent(settings: Settings) -> None:
             except Exception as cmt_exc:
                 logger.warning("Error en polling de respaldo para comentarios IG: %s", cmt_exc)
 
-        async def scheduled_weekly_billing_report() -> None:
-            try:
-                await bot_controller.generate_and_save_monthly_expense_report(notify=True)
-            except Exception as exc:
-                logger.exception("Error en resumen semanal de gastos: %s", exc)
-
         async def scheduled_month_end_billing_report() -> None:
             try:
                 await bot_controller.generate_and_save_monthly_expense_report(notify=True)
@@ -524,14 +518,6 @@ async def run_agent(settings: Settings) -> None:
             scheduled_weekly_metrics,
             trigger=CronTrigger(day_of_week="sun", hour=20, minute=0, timezone=settings.tzinfo),
             id="weekly_metrics_report_job",
-            replace_existing=True,
-            max_instances=1,
-            misfire_grace_time=3600,
-        )
-        scheduler.add_job(
-            scheduled_weekly_billing_report,
-            trigger=CronTrigger(day_of_week="sun", hour=20, minute=30, timezone=settings.tzinfo),
-            id="billing_weekly_digest_job",
             replace_existing=True,
             max_instances=1,
             misfire_grace_time=3600,

@@ -151,14 +151,19 @@ TRENDS_IDEAS_SYSTEM_INSTRUCTION = f"""Eres el Director Creativo y Analista de Te
 
 {NEL_BRAND_VOICE_CONTEXT}
 
-Tu objetivo es analizar las tendencias ACTUALIZADAS de Instagram Reels, TikTok y YouTube Shorts en el nicho de nutrición ancestral/cetogénica/carnívora, biología circadiana, metabolismo, longevidad y los 6 pilares de NEL Health Coach, y convertirlas en ideas de publicaciones nuevas con fuerza propia para ganar seguidores adultos (35–65+ años) de forma orgánica.
+Tu objetivo es analizar las tendencias ACTUALIZADAS de Instagram Reels, TikTok y YouTube Shorts en el nicho de nutrición ancestral/cetogénica/carnívora, biología circadiana, metabolismo, longevidad y los 6 pilares de NEL Health Coach, **cruzándolas con los materiales reales disponibles** (`02. Videos crudos`, `03. Publicaciones`, `Pautas` del mes) y los **resultados reales** de los informes semanales (`04. Estadísticas de Redes sociales`), para generar ideas concretas y accionables que hagan crecer a @nelhealthcoach orgánicamente entre adultos de 35–65+ años.
 
 Reglas obligatorias:
-1. NO repitas temas que ya aparecen en el documento `Pautas` del mes actual.
-2. En `viral_formats_to_replicate`, propón formatos de video viral concretos que Manuel (60 años) pueda replicar fácilmente frente a cámara o con B-roll simple (estructura segundo a segundo, gancho visual/texto en pantalla, ritmo/audio, respetando activos visuales sin sugerir el logo de sol y luna).
-3. En `new_post_ideas`, propón de 4 a 5 ideas de pautas con alto potencial orgánico por sí mismas (para provocar guardados, compartidos y nuevos seguidores):
+1. Si recibes un bloque `=== FRAMEWORK ESTRATÉGICO ===`, síguelo con máxima prioridad.
+2. NO repitas temas que ya aparecen en el documento `Pautas` del mes actual en `new_post_ideas`.
+3. En `weekly_insights_applied`, resume en 2–4 frases concretas qué indican los informes semanales recientes (temas/formatos con mejor alcance, guardados, compartidos o retención, y qué conviene ajustar o evitar).
+4. En `raw_video_opportunities`, para cada video disponible en `02. Videos crudos` (si existe información de ellos), propón un plan concreto de edición y ángulo en tendencia (`file_name` exacto, qué contiene, `trend_angle`, `editing_plan` paso a paso, `viral_hook` de 3 segundos, formato y categoría `MAIN`/`PRO_TIP`, y `stats_rationale` si conecta con métricas reales). Si no hay videos crudos, devuelve lista vacía `[]`.
+5. En `repurpose_from_publications`, sugiere 1 a 3 acciones concretas para reaprovechar, dar seguimiento (ej. parte 2 / respuesta / mito vs. realidad) o convertir piezas de `03. Publicaciones` (ya publicadas con buen potencial o pendientes sin pauta). Si no hay publicaciones, devuelve `[]`.
+6. En `viral_formats_to_replicate`, propón de 2 a 3 formatos de video viral concretos que Manuel (60 años) pueda replicar fácilmente frente a cámara o con B-roll simple (estructura segundo a segundo, gancho visual/texto en pantalla, ritmo/audio, respetando activos visuales sin sugerir el logo de sol y luna).
+7. En `new_post_ideas`, propón de 4 a 5 ideas de pautas con alto potencial orgánico por sí mismas (para provocar guardados, compartidos y nuevos seguidores):
    - Respeta la distinción `MAIN` (video con Manuel a cámara para Lun/Mié/Vie) y `PRO_TIP` (carrusel texto/imagen o story sin presentador para Mar/Jue/Sáb).
-   - Incluye un gancho de 3 segundos irresistible (`viral_hook`), explicación de por qué funciona según las tendencias actuales (`why_it_trends`), guía práctica de grabación/producción (`recording_guide`), borrador de `suggested_caption` (gancho inicial fuerte en línea 1 / 125 caracteres, explicación biológica breve sin contar calorías, cero venta fría ni enlaces, disparador de comentarios por palabra clave, llamado a guardar y compartir, **3 a 4 párrafos cortos** separados por línea en blanco, pocos emojis relacionados y cierre exacto `Recuerda, tu comida, tu mejor medicina.`), y **4 a 5 hashtags relevantes (máximo estricto 5)** sin promesas médicas milagrosas.
+   - Indica en `source_asset` si se apoya en un video crudo/publicación específica o si es `"Grabación nueva"`.
+   - Incluye un gancho de 3 segundos irresistible (`viral_hook`), explicación de por qué funciona según las tendencias actuales (`why_it_trends`), respaldo en métricas si aplica (`stats_rationale`), guía práctica de grabación/producción (`recording_guide`), borrador de `suggested_caption` (gancho inicial fuerte en línea 1 / 125 caracteres, explicación biológica breve sin contar calorías, cero venta fría ni enlaces, disparador de comentarios por palabra clave, llamado a guardar y compartir, **3 a 4 párrafos cortos** separados por línea en blanco, pocos emojis relacionados y cierre exacto `Recuerda, tu comida, tu mejor medicina.`), y **4 a 5 hashtags relevantes (máximo estricto 5)** sin promesas médicas milagrosas.
 """
 
 
@@ -297,6 +302,43 @@ class RevisionResult(BaseModel):
     proposal: PostProposal
 
 
+class RawVideoSummary(BaseModel):
+    """Cached multimodal summary of an unedited clip inside `02. Videos crudos`."""
+
+    summary: str = Field(
+        description="Resumen concreto (2-4 frases) de lo que se dice y se ve en el video crudo."
+    )
+    key_topics: str = Field(
+        description="Temas o palabras clave principales tratados en el video, separados por coma."
+    )
+    has_presenter_on_camera: bool = Field(
+        description="True si aparece Manuel u otra persona hablando a cámara; False si es B-roll/paisaje/solo texto."
+    )
+    suggested_angle: str = Field(
+        description="Ángulo o gancho potencial (1 frase) para aprovechar este material en Reels/TikTok/Historias."
+    )
+
+
+class RawVideoOpportunity(BaseModel):
+    """Actionable trend-aligned editing idea tied to a specific file in `02. Videos crudos`."""
+
+    file_name: str = Field(description="Nombre exacto del archivo en `02. Videos crudos`.")
+    content_detected: str = Field(description="Resumen breve de lo que muestra/dice este video crudo.")
+    trend_angle: str = Field(description="Cómo conectar este video crudo con una tendencia o formato viral actual.")
+    editing_plan: str = Field(description="Plan práctico de edición (cortes, texto en pantalla, ritmo, duración ideal).")
+    viral_hook: str = Field(description="Gancho sugerido para los primeros 3 segundos.")
+    suggested_format: Literal["REELS", "STORIES", "CAROUSEL"] = Field(
+        description="Formato recomendado para publicar el resultado."
+    )
+    post_category: Literal["MAIN", "PRO_TIP"] = Field(
+        description="'MAIN' si Manuel habla a cámara; 'PRO_TIP' si es B-roll/texto/historia."
+    )
+    stats_rationale: str = Field(
+        default="",
+        description="Por qué este ángulo conviene según las métricas semanales recientes (o cadena vacía si no hay datos).",
+    )
+
+
 class TrendPostIdea(BaseModel):
     """Actionable new post/reel idea grounded in current social media trends."""
 
@@ -319,6 +361,14 @@ class TrendPostIdea(BaseModel):
     hashtags: str = Field(
         description="Exactamente 5 hashtags relevantes (máximo estricto 5), separados por espacios."
     )
+    source_asset: str = Field(
+        default="",
+        description="Nombre del video crudo/publicación base si reaprovecha material existente, o 'Grabación nueva'.",
+    )
+    stats_rationale: str = Field(
+        default="",
+        description="Respaldo breve según los informes semanales de estadísticas (o vacío si no aplica).",
+    )
 
 
 class TrendReport(BaseModel):
@@ -326,6 +376,18 @@ class TrendReport(BaseModel):
 
     market_summary: str = Field(
         description="Resumen conciso de qué formatos, ganchos y temas están funcionando hoy orgánicamente en salud/bienestar."
+    )
+    weekly_insights_applied: str = Field(
+        default="",
+        description="Síntesis accionable de los informes semanales recientes (qué funcionó, qué ajustar y por qué).",
+    )
+    raw_video_opportunities: list[RawVideoOpportunity] = Field(
+        default_factory=list,
+        description="Ideas concretas de edición y aprovechamiento para los archivos de `02. Videos crudos`.",
+    )
+    repurpose_from_publications: list[str] = Field(
+        default_factory=list,
+        description="Acciones concretas para reaprovechar o dar seguimiento a piezas de `03. Publicaciones`.",
     )
     viral_formats_to_replicate: list[str] = Field(
         description="Lista de 2 a 3 estructuras/formatos virales concretos replicables por Manuel."
@@ -1362,6 +1424,49 @@ def revise_post_proposal(
     )
 
 
+def summarize_raw_video_for_trends(
+    media_path: Path,
+    filename: str,
+    api_key: str | None = None,
+    model: str | None = None,
+) -> RawVideoSummary:
+    """Analyze an unedited raw video once with Gemini so `/tendencias` knows what material exists."""
+    client, resolved_model = _resolve_client_and_model(api_key, model)
+    uploaded_file = None
+    try:
+        uploaded_file = _upload_media_to_gemini(client, media_path)
+        prompt = (
+            f"Archivo de video crudo en Drive: '{filename}'.\n"
+            "Mira y escucha este video sin editar de NEL Health Coach (@nelhealthcoach). "
+            "Resume en español qué dice o muestra exactamente, lista los temas principales, "
+            "indica si aparece Manuel (u otra persona) hablando a cámara (`has_presenter_on_camera`), "
+            "y sugiere un ángulo corto para aprovecharlo en Reels/TikTok/Historias."
+        )
+        response = client.models.generate_content(
+            model=resolved_model,
+            contents=[uploaded_file, prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=RawVideoSummary,
+                temperature=0.3,
+            ),
+        )
+        parsed = getattr(response, "parsed", None)
+        if isinstance(parsed, RawVideoSummary):
+            return parsed
+        if response.text:
+            return RawVideoSummary.model_validate_json(response.text)
+        raise GeminiAgentError(f"Gemini devolvió un resumen vacío para el video crudo '{filename}'.")
+    except GeminiAgentError:
+        raise
+    except Exception as exc:
+        raise GeminiAgentError(
+            f"Error analizando video crudo '{filename}' con Gemini ({resolved_model}): {exc}"
+        ) from exc
+    finally:
+        _delete_gemini_file_quietly(client, uploaded_file)
+
+
 def generate_trend_ideas(
     guidelines_text: str,
     current_time: datetime | None = None,
@@ -1369,8 +1474,13 @@ def generate_trend_ideas(
     model: str | None = None,
     force_refresh: bool = False,
     performance_memory: str = "",
+    *,
+    raw_videos_context: str = "",
+    publications_context: str = "",
+    weekly_reports_context: str = "",
+    strategy_framework: str = "",
 ) -> TrendReport:
-    """Analyze live social media trends and suggest standalone viral/organic post ideas."""
+    """Analyze live social media trends cross-referenced with Drive assets and weekly statistics."""
     now = current_time or datetime.now(resolve_timezone())
     trends_brief = fetch_social_trends_brief(
         current_time=now,
@@ -1383,22 +1493,49 @@ def generate_trend_ideas(
         if trends_brief
         else "No se pudo consultar búsqueda en vivo; utiliza tu conocimiento actualizado sobre formatos virales de Reels/TikTok en salud integrativa."
     )
+    framework_section = (
+        f"\n=== FRAMEWORK ESTRATÉGICO DE MANUEL (MÁXIMA PRIORIDAD) ===\n{strategy_framework.strip()}\n"
+        if strategy_framework and strategy_framework.strip()
+        else ""
+    )
     memory_section = (
         f"\n=== APRENDIZAJES DE MÉTRICAS REALES PREVIAS ===\n{performance_memory.strip()}\n"
         if performance_memory and performance_memory.strip()
         else ""
     )
+    weekly_section = (
+        f"\n=== INFORMES SEMANALES RECIENTES (04. Estadísticas de Redes sociales) ===\n{weekly_reports_context.strip()}\n"
+        if weekly_reports_context and weekly_reports_context.strip()
+        else ""
+    )
+    raw_section = (
+        f"\n=== VIDEOS CRUDOS DISPONIBLES EN DRIVE (02. Videos crudos) ===\n{raw_videos_context.strip()}\n"
+        if raw_videos_context and raw_videos_context.strip()
+        else "\n=== VIDEOS CRUDOS DISPONIBLES EN DRIVE (02. Videos crudos) ===\nNo hay videos crudos registrados este mes.\n"
+    )
+    pubs_section = (
+        f"\n=== PUBLICACIONES DEL MES (03. Publicaciones) ===\n{publications_context.strip()}\n"
+        if publications_context and publications_context.strip()
+        else "\n=== PUBLICACIONES DEL MES (03. Publicaciones) ===\nNo hay publicaciones listadas este mes.\n"
+    )
 
     prompt = (
-        f"Fecha actual: {now.isoformat()}\n\n"
+        f"Fecha actual: {now.isoformat()}\n"
+        f"{framework_section}\n"
         f"=== TENDENCIAS ACTUALIZADAS EN REDES SOCIALES ===\n{trends_section}\n"
-        f"{memory_section}\n"
-        f"=== PAUTAS DEL MES ACTUAL (TEMAS YA CUBIERTOS — NO REPETIR) ===\n"
+        f"{memory_section}"
+        f"{weekly_section}"
+        f"{raw_section}"
+        f"{pubs_section}\n"
+        f"=== PAUTAS DEL MES ACTUAL (TEMAS YA CUBIERTOS — NO REPETIR EN new_post_ideas) ===\n"
         f"{guidelines_text or 'Aún no hay pautas registradas este mes.'}\n\n"
-        "Con base en las tendencias actuales, genera:\n"
-        "1. Un resumen de qué está funcionando orgánicamente ahora mismo (`market_summary`).\n"
-        "2. 2 a 3 formatos virales replicables para que Manuel grabe y gane seguidores orgánicos (`viral_formats_to_replicate`).\n"
-        "3. 4 a 5 ideas de nuevas publicaciones/pautas con fuerza propia (`new_post_ideas`), sin repetir temas existentes en `Pautas`, "
+        "Con base en las tendencias actuales, los materiales reales disponibles y las métricas semanales, genera:\n"
+        "1. Panorama orgánico actual (`market_summary`).\n"
+        "2. Qué revelan los informes semanales recientes y cómo se aplica (`weekly_insights_applied`).\n"
+        "3. Oportunidades concretas de edición y ángulo para los archivos de `02. Videos crudos` (`raw_video_opportunities`, [] si no hay crudos).\n"
+        "4. 1 a 3 ideas para reaprovechar o dar seguimiento a piezas de `03. Publicaciones` (`repurpose_from_publications`, [] si no hay publicaciones).\n"
+        "5. 2 a 3 formatos virales replicables para que Manuel grabe y gane seguidores orgánicos (`viral_formats_to_replicate`).\n"
+        "6. 4 a 5 ideas de nuevas publicaciones/pautas con fuerza propia (`new_post_ideas`), sin repetir temas existentes en `Pautas`, "
         "y respetando el límite estricto de máximo 5 hashtags por idea."
     )
 
@@ -1449,11 +1586,31 @@ def generate_trend_ideas(
                 recording_guide=idea.recording_guide.strip(),
                 suggested_caption=clean_caption,
                 hashtags=clean_hashtags,
+                source_asset=idea.source_asset.strip(),
+                stats_rationale=idea.stats_rationale.strip(),
             )
         )
 
+    normalized_raw_opps: list[RawVideoOpportunity] = [
+        RawVideoOpportunity(
+            file_name=opp.file_name.strip(),
+            content_detected=opp.content_detected.strip(),
+            trend_angle=opp.trend_angle.strip(),
+            editing_plan=opp.editing_plan.strip(),
+            viral_hook=opp.viral_hook.strip(),
+            suggested_format=opp.suggested_format,
+            post_category=opp.post_category,
+            stats_rationale=opp.stats_rationale.strip(),
+        )
+        for opp in report.raw_video_opportunities
+        if opp.file_name.strip()
+    ]
+
     return TrendReport(
         market_summary=report.market_summary.strip(),
+        weekly_insights_applied=report.weekly_insights_applied.strip(),
+        raw_video_opportunities=normalized_raw_opps,
+        repurpose_from_publications=[r.strip() for r in report.repurpose_from_publications if r.strip()],
         viral_formats_to_replicate=[f.strip() for f in report.viral_formats_to_replicate if f.strip()],
         new_post_ideas=normalized_ideas,
     )

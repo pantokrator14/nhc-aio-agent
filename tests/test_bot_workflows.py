@@ -194,6 +194,12 @@ class TestWeeklyReportAndScriptWorkflows(unittest.IsolatedAsyncioTestCase):
             ), patch(
                 "telegram_bot.generate_weekly_metrics_report", return_value=fake_report
             ), patch(
+                "telegram_bot.list_month_media_files", return_value=[]
+            ), patch(
+                "telegram_bot.list_raw_videos", return_value=[]
+            ), patch(
+                "telegram_bot.generate_trend_ideas", side_effect=RuntimeError("trends skipped in unit test")
+            ), patch(
                 "telegram_bot.create_or_update_google_doc", return_value=("doc_999", True)
             ) as mock_doc:
                 await bot_ctrl.generate_and_save_weekly_report(reference_dt=ref_dt)
@@ -231,6 +237,12 @@ class TestWeeklyReportAndScriptWorkflows(unittest.IsolatedAsyncioTestCase):
                 "telegram_bot.fetch_tiktok_recent_videos", AsyncMock(return_value=[])
             ), patch(
                 "telegram_bot.generate_weekly_metrics_report", return_value=fake_report
+            ), patch(
+                "telegram_bot.list_month_media_files", return_value=[]
+            ), patch(
+                "telegram_bot.list_raw_videos", return_value=[]
+            ), patch(
+                "telegram_bot.generate_trend_ideas", side_effect=RuntimeError("trends skipped in unit test")
             ), patch(
                 "telegram_bot.create_or_update_google_doc",
                 side_effect=DriveStorageQuotaError("Service Account sin cuota (403 storageQuotaExceeded)."),
@@ -277,6 +289,12 @@ class TestWeeklyReportAndScriptWorkflows(unittest.IsolatedAsyncioTestCase):
                 "telegram_bot.fetch_tiktok_recent_videos", AsyncMock(return_value=[])
             ), patch(
                 "telegram_bot.generate_weekly_metrics_report", return_value=fake_report
+            ), patch(
+                "telegram_bot.list_month_media_files", return_value=[]
+            ), patch(
+                "telegram_bot.list_raw_videos", return_value=[]
+            ), patch(
+                "telegram_bot.generate_trend_ideas", side_effect=RuntimeError("trends skipped in unit test")
             ), patch(
                 "telegram_bot.create_or_update_google_doc",
                 side_effect=DriveStorageQuotaError("storageQuotaExceeded"),

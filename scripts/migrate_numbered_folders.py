@@ -19,8 +19,6 @@ from drive_service import (  # noqa: E402
     PUBLICATIONS_FOLDER_NAME,
     RAW_VIDEOS_FOLDER_NAME,
     STATISTICS_FOLDER_NAME,
-    TEMPLATES_FOLDER_NAME,
-    VIDEO_TEMPLATES_FOLDER_NAME,
     _execute_with_retry,
     _get_drive_client,
     _list_week_subfolders,
@@ -42,10 +40,6 @@ CANONICAL_BY_STRIPPED_NAME = {
     "estadistica": STATISTICS_FOLDER_NAME,
     "estadisticas de redes sociales": STATISTICS_FOLDER_NAME,
     "estadistica de redes sociales": STATISTICS_FOLDER_NAME,
-    "plantillas": TEMPLATES_FOLDER_NAME,
-    "plantilla": TEMPLATES_FOLDER_NAME,
-    "plantillas de video": VIDEO_TEMPLATES_FOLDER_NAME,
-    "plantilla de video": VIDEO_TEMPLATES_FOLDER_NAME,
 }
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import html
 import io
 import logging
@@ -103,6 +104,21 @@ def parse_billing_period_args(
             return reference_now.strftime("%Y"), f"{month_num:02d}"
 
     return reference_now.strftime("%Y"), reference_now.strftime("%m")
+
+
+def is_billing_report_eligible(year_str: str, month_str: str, now: datetime) -> bool:
+    """Allow automatic monthly expense report generation only at month-end or for past months."""
+    try:
+        target_ym = (int(year_str), int(month_str))
+    except (TypeError, ValueError):
+        return False
+    current_ym = (now.year, now.month)
+    if target_ym < current_ym:
+        return True
+    if target_ym == current_ym:
+        last_day = calendar.monthrange(now.year, now.month)[1]
+        return now.day == last_day
+    return False
 
 
 def apply_manual_invoice_edits(
@@ -270,6 +286,42 @@ class BillingBotMixin:
     def _billing_drive_creds(self) -> Path:
         return self.settings.google_oauth_credentials or self.settings.google_application_credentials
 
+    def _should_auto_update_billing_report(self, year_str: str, month_str: str) -> bool:
+        return is_billing_report_eligible(year_str, month_str, self._get_reference_now())  # type: ignore[attr-defined]
+
+    def _format_invoice_added_short_html(
+        self,
+        rec: dict[str, Any],
+        *,
+        doc_url: str = "",
+    ) -> str:
+        """Compact confirmation message when a new invoice is added to Drive/Telegram."""
+        curr = str(rec.get("currency", "USD")).upper()
+        total = float(rec.get("total_amount", 0.0) or 0.0)
+        usd_eq = float(rec.get("usd_equivalent", 0.0) or 0.0)
+        amt_str = f"${total:,.2f} {curr}" if curr == "USD" else f"{total:,.2f} {curr}"
+        if curr != "USD" and usd_eq > 0:
+            amt_str += f" (≈ ${usd_eq:,.2f} USD)"
+        cat_name = str(rec.get("category_name", "N/D"))
+        cat_source = str(rec.get("category_source", "")).upper()
+        cat_badge = " (IA)" if cat_source == "AI" else (" (manual)" if cat_source == "MANUAL" else "")
+        additional_files = [
+            f for f in (rec.get("additional_files") or []) if isinstance(f, dict) and f.get("file_id")
+        ]
+        extra_files = f" ({1 + len(additional_files)} capturas)" if additional_files else ""
+        msg = (
+            f"🧾 Se agregó una nueva factura a la carpeta <b>{html.escape(cat_name)}</b>{cat_badge} "
+            f"por un monto de <b>{html.escape(amt_str)}</b>{extra_files}."
+        )
+        links: list[str] = []
+        if rec.get("web_view_link"):
+            links.append(f"<a href=\"{html.escape(str(rec['web_view_link']))}\">Ver en Drive</a>")
+        if doc_url:
+            links.append(f"<a href=\"{html.escape(doc_url)}\">Informe mensual</a>")
+        if links:
+            msg += "\n🔗 " + " | ".join(links)
+        return msg
+
     @staticmethod
     def _build_invoice_keyboard(file_id: str) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
@@ -423,9 +475,14 @@ class BillingBotMixin:
         *,
         header: str = "🧾 Nueva factura detectada",
         doc_url: str = "",
+        short: bool = False,
     ) -> None:
         """Send an invoice card to admins and persist `(chat_id -> message_id)` for in-place updates."""
-        text = self._format_invoice_html(rec, header=header, doc_url=doc_url)
+        text = (
+            self._format_invoice_added_short_html(rec, doc_url=doc_url)
+            if short
+            else self._format_invoice_html(rec, header=header, doc_url=doc_url)
+        )
         markup = self._build_invoice_keyboard(file_id)
         if self.application is None:
             await self._send_admin_message(text=text, reply_markup=markup)  # type: ignore[attr-defined]
@@ -514,7 +571,7 @@ class BillingBotMixin:
         )
 
         if not pending_files:
-            if reconciled_pairs:
+            if reconciled_pairs and self._should_auto_update_billing_report(target_year, target_month):
                 await self.generate_and_save_monthly_expense_report(
                     year_str=target_year,
                     month_str=target_month,
@@ -650,7 +707,7 @@ class BillingBotMixin:
                 )
                 existing_by_id[file_id] = record
                 valid_count += 1
-                await self._send_admin_invoice_card(file_id, record)
+                await self._send_admin_invoice_card(file_id, record, short=True)
             except Exception as exc:
                 logger.exception("Error procesando factura '%s' (%s): %s", file_name, file_id, exc)
                 await self.notify_error(  # type: ignore[attr-defined]
@@ -660,7 +717,9 @@ class BillingBotMixin:
                 if temp_path is not None:
                     temp_path.unlink(missing_ok=True)
 
-        if valid_count > 0 or merged_count > 0:
+        if (valid_count > 0 or merged_count > 0) and self._should_auto_update_billing_report(
+            target_year, target_month
+        ):
             await self.generate_and_save_monthly_expense_report(
                 year_str=target_year,
                 month_str=target_month,
@@ -1264,23 +1323,24 @@ class BillingBotMixin:
                 )
                 result_cards.append((primary_id, primary_record, header, False))
 
-            # Update monthly Google Doc silently (no separate report spam message)
+            # Only update the monthly Google Doc at month-end or for past months
             doc_url = ""
-            try:
-                await self.generate_and_save_monthly_expense_report(
-                    year_str=batch.year_str,
-                    month_str=batch.month_str,
-                    notify=False,
-                )
-                report_rec = await asyncio.to_thread(
-                    get_monthly_report_record,
-                    period_key,
-                    self.settings.state_file_path,
-                )
-                if report_rec and report_rec.get("doc_id"):
-                    doc_url = f"https://docs.google.com/document/d/{report_rec['doc_id']}/edit"
-            except Exception as rep_exc:
-                logger.warning("No se pudo actualizar Google Doc tras subir factura por Telegram: %s", rep_exc)
+            if self._should_auto_update_billing_report(batch.year_str, batch.month_str):
+                try:
+                    await self.generate_and_save_monthly_expense_report(
+                        year_str=batch.year_str,
+                        month_str=batch.month_str,
+                        notify=False,
+                    )
+                    report_rec = await asyncio.to_thread(
+                        get_monthly_report_record,
+                        period_key,
+                        self.settings.state_file_path,
+                    )
+                    if report_rec and report_rec.get("doc_id"):
+                        doc_url = f"https://docs.google.com/document/d/{report_rec['doc_id']}/edit"
+                except Exception as rep_exc:
+                    logger.warning("No se pudo actualizar Google Doc tras subir factura por Telegram: %s", rep_exc)
 
             # Render cards with minimum possible messages (edit status_msg in place!)
             consumed_status_msg = False
@@ -1289,7 +1349,11 @@ class BillingBotMixin:
                     edited = await self._edit_existing_invoice_card(rec, header=header, doc_url=doc_url)
                     if edited:
                         continue
-                text = self._format_invoice_html(rec, header=header, doc_url=doc_url)
+                text = (
+                    self._format_invoice_html(rec, header=header, doc_url=doc_url)
+                    if was_merged
+                    else self._format_invoice_added_short_html(rec, doc_url=doc_url)
+                )
                 markup = self._build_invoice_keyboard(file_id)
                 if not consumed_status_msg and status_msg is not None:
                     try:
@@ -1537,14 +1601,17 @@ class BillingBotMixin:
                 reply_markup=self._build_invoice_keyboard(str(updated["file_id"])),
                 disable_web_page_preview=True,
             )
-            try:
-                await self.generate_and_save_monthly_expense_report(
-                    year_str=str(updated.get("year", "")),
-                    month_str=str(updated.get("month", "")),
-                    notify=False,
-                )
-            except Exception as rep_exc:
-                logger.warning("No se pudo actualizar informe tras mover factura: %s", rep_exc)
+            upd_year = str(updated.get("year", ""))
+            upd_month = str(updated.get("month", ""))
+            if self._should_auto_update_billing_report(upd_year, upd_month):
+                try:
+                    await self.generate_and_save_monthly_expense_report(
+                        year_str=upd_year,
+                        month_str=upd_month,
+                        notify=False,
+                    )
+                except Exception as rep_exc:
+                    logger.warning("No se pudo actualizar informe tras mover factura: %s", rep_exc)
             return
 
         rec = await asyncio.to_thread(
@@ -1610,11 +1677,14 @@ class BillingBotMixin:
             )
             if hasattr(self, "_safe_delete_message_obj"):
                 await self._safe_delete_message_obj(getattr(query, "message", None))  # type: ignore[attr-defined]
-            await self.generate_and_save_monthly_expense_report(
-                year_str=str(rec.get("year", "")),
-                month_str=str(rec.get("month", "")),
-                notify=False,
-            )
+            rec_year = str(rec.get("year", ""))
+            rec_month = str(rec.get("month", ""))
+            if self._should_auto_update_billing_report(rec_year, rec_month):
+                await self.generate_and_save_monthly_expense_report(
+                    year_str=rec_year,
+                    month_str=rec_month,
+                    notify=False,
+                )
             return
 
         if action == "inv_edit":
@@ -1710,9 +1780,12 @@ class BillingBotMixin:
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
             )
-        await self.generate_and_save_monthly_expense_report(
-            year_str=str(updated.get("year", "")),
-            month_str=str(updated.get("month", "")),
-            notify=False,
-        )
+        upd_year = str(updated.get("year", ""))
+        upd_month = str(updated.get("month", ""))
+        if self._should_auto_update_billing_report(upd_year, upd_month):
+            await self.generate_and_save_monthly_expense_report(
+                year_str=upd_year,
+                month_str=upd_month,
+                notify=False,
+            )
         return True

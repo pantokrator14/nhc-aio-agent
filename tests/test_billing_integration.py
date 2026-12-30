@@ -264,8 +264,6 @@ class TestUnifiedDriveAndConfig(unittest.TestCase):
                 "04. Estadísticas de Redes sociales",
                 "02. Videos crudos",
                 "03. Publicaciones",
-                "05. Plantillas",
-                "06. Plantillas de video",
             ],
         )
 
@@ -331,6 +329,7 @@ class TestBillingBotIntegration(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             bot_ctrl, mock_tg_bot = _make_bot(tmp)
+            bot_ctrl._get_reference_now = lambda: datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
             struct = billing_service.BillingMonthStructure(
                 year_str="2026",
                 month_str="12",
@@ -394,7 +393,12 @@ class TestBillingBotIntegration(unittest.IsolatedAsyncioTestCase):
                 res = await bot_ctrl.process_billing_period(year_str="2026", month_str="12")
 
             self.assertEqual(res["valid"], 1)
-            self.assertEqual(mock_doc.call_args.args[0], "fin_12")
+            # Mid-month Drive upload MUST NOT trigger monthly expense report generation
+            mock_doc.assert_not_called()
+            short_msg = mock_tg_bot.send_message.call_args.kwargs["text"]
+            self.assertIn("Se agregó una nueva factura a la carpeta", short_msg)
+            self.assertIn("01. Infraestructura e IA", short_msg)
+            self.assertIn("$24.00 USD", short_msg)
 
             # Verify /gastos, /facturas, and /finanzas
             msg_gastos = MagicMock()
@@ -449,7 +453,7 @@ class TestBillingBotIntegration(unittest.IsolatedAsyncioTestCase):
                     ),
                     SimpleNamespace(),
                 )
-            mock_regen.assert_awaited_once()
+            mock_regen.assert_not_awaited()
             updated = billing_service.get_invoice_record("inv_do_1", bot_ctrl.settings.state_file_path)
             self.assertEqual(updated["total_amount"], 30.0)
             self.assertEqual(updated["status"], "CONFIRMED")
@@ -469,6 +473,69 @@ class TestBillingBotIntegration(unittest.IsolatedAsyncioTestCase):
             status_text = msg_status.reply_text.call_args.args[0]
             self.assertIn("Finanzas (12/2026):", status_text)
             self.assertIn("$30.00 USD", status_text)
+
+    async def test_billing_report_eligibility_and_late_month_update(self) -> None:
+        from billing_bot import is_billing_report_eligible
+
+        mid_dec = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+        last_dec = datetime(2026, 12, 31, 21, 0, tzinfo=timezone.utc)
+        early_jan = datetime(2027, 1, 2, 10, 0, tzinfo=timezone.utc)
+        self.assertFalse(is_billing_report_eligible("2026", "12", mid_dec))
+        self.assertTrue(is_billing_report_eligible("2026", "12", last_dec))
+        self.assertTrue(is_billing_report_eligible("2026", "12", early_jan))
+        self.assertTrue(is_billing_report_eligible("2026", "11", mid_dec))
+        self.assertFalse(is_billing_report_eligible("2027", "01", mid_dec))
+
+        # Past-month (or month-end) invoice SHOULD update the monthly report
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bot_ctrl, _mock_tg_bot = _make_bot(tmp)
+            bot_ctrl._get_reference_now = lambda: last_dec
+            struct = billing_service.BillingMonthStructure(
+                year_str="2026",
+                month_str="12",
+                month_folder_id="m_12",
+                finance_folder_id="fin_12",
+                created_month=False,
+                created_finance=False,
+                created_categories=(),
+                category_folders={
+                    "infraestructura_ia": billing_service.CategoryFolderInfo(
+                        key="infraestructura_ia",
+                        canonical_name="01. Infraestructura e IA",
+                        drive_name="01. Infraestructura e IA",
+                        folder_id="cat_ia",
+                    )
+                },
+            )
+            pending_files = [
+                {
+                    "id": "inv_end_1",
+                    "name": "do_end.pdf",
+                    "mimeType": "application/pdf",
+                    "category_key": "infraestructura_ia",
+                    "category_name": "01. Infraestructura e IA",
+                    "version_signature": "s1",
+                }
+            ]
+            extracted = billing_gemini.ExtractedInvoice(
+                is_valid_invoice=True,
+                vendor="DigitalOcean",
+                total_amount=24.0,
+                currency="USD",
+                usd_equivalent=24.0,
+            )
+            with patch("billing_bot.ensure_month_billing_structure", return_value=struct), patch(
+                "billing_bot.list_month_pending_invoices", return_value=(pending_files, 1)
+            ), patch(
+                "billing_bot.fetch_invoice_payload_for_ai", return_value=(None, "DigitalOcean $24.00")
+            ), patch(
+                "billing_bot.analyze_invoice_file", return_value=extracted
+            ), patch.object(
+                bot_ctrl, "generate_and_save_monthly_expense_report", new=AsyncMock()
+            ) as mock_gen:
+                await bot_ctrl.process_billing_period(year_str="2026", month_str="12")
+            mock_gen.assert_awaited_once()
 
     def test_parse_billing_period_args_and_manual_edits(self) -> None:
         ref = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
@@ -773,7 +840,7 @@ class TestBillingBotIntegration(unittest.IsolatedAsyncioTestCase):
                 "billing_bot.upload_file_to_drive", side_effect=_fake_upload
             ) as mock_upload, patch.object(
                 bot_ctrl, "generate_and_save_monthly_expense_report", new=AsyncMock()
-            ):
+            ) as mock_batch_report:
                 await bot_ctrl.handle_admin_media_capture(upd1, ctx)
                 await bot_ctrl.handle_admin_media_capture(upd2, ctx)
                 self.assertEqual(msg1.reply_text.await_count, 1)
@@ -785,6 +852,8 @@ class TestBillingBotIntegration(unittest.IsolatedAsyncioTestCase):
             # Single Gemini call analyzing BOTH screenshots together!
             self.assertEqual(mock_batch_ai.call_count, 1)
             self.assertEqual(len(mock_batch_ai.call_args.kwargs["items"]), 2)
+            # Mid-month Telegram upload MUST NOT generate/update the monthly report
+            mock_batch_report.assert_not_awaited()
             # Both files uploaded to AI-detected folder `folder_infraestructura_ia`
             self.assertEqual(mock_upload.call_count, 2)
             self.assertEqual(mock_upload.call_args_list[0].args[1], "folder_infraestructura_ia")
@@ -796,12 +865,14 @@ class TestBillingBotIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(active[0]["invoice_number"], "GPA.3311-2244")
             self.assertEqual(active[0]["payment_method"], "Visa •••• 4242")
             self.assertEqual(len(active[0]["additional_files"]), 1)
-            # Status message was edited IN PLACE (zero extra new messages!)
+            # Status message was edited IN PLACE with the short confirmation message!
             self.assertEqual(mock_tg_bot.send_message.await_count, 0)
             final_html = status_msg.edit_text.call_args_list[-1].args[0]
-            self.assertIn("2 capturas consolidadas", final_html)
+            self.assertIn("Se agregó una nueva factura a la carpeta", final_html)
+            self.assertIn("01. Infraestructura e IA", final_html)
+            self.assertIn("$19.99 USD", final_html)
+            self.assertIn("2 capturas", final_html)
             self.assertIn("(IA)", final_html)
-            self.assertIn("Suscripción de IA de Google.", final_html)
 
             # Verify category picker callback_data lengths stay <= 64 bytes even with long Drive IDs
             primary_id = active[0]["file_id"]

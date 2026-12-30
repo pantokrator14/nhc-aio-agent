@@ -64,6 +64,7 @@ from drive_service import (
     clear_meta_auth_state,
     clear_tiktok_weekly_captures,
     collect_previous_weekly_reports,
+    collect_recent_weekly_reports,
     compute_month_week_info,
     compute_next_numbering_and_filename,
     create_or_update_google_doc,
@@ -86,6 +87,7 @@ from drive_service import (
     get_monthly_guidelines,
     get_next_location_label,
     get_performance_memory,
+    get_raw_video_catalog,
     get_resources_catalog,
     get_scheduled_times_from_state,
     get_tiktok_weekly_snapshots,
@@ -95,6 +97,7 @@ from drive_service import (
     is_comment_processed,
     is_last_weekly_report_of_month,
     list_month_media_files,
+    list_raw_videos,
     load_scheduled_sessions,
     load_state,
     mark_comment_processed,
@@ -120,9 +123,11 @@ from drive_service import (
     save_admin_profile,
     save_guideline_month_snapshot,
     save_performance_memory,
+    save_raw_video_summary,
     save_scheduled_session,
     set_temp_public_link,
     set_ui_message_id,
+    summarize_publications_inventory,
     sync_resources_folder,
     unmark_entry_published_in_monthly_doc,
     unmark_guideline_header_published,
@@ -136,6 +141,7 @@ from gemini_agent import (
     MAX_INSTAGRAM_HASHTAGS,
     IgReplySuggestions,
     PostProposal,
+    RawVideoOpportunity,
     RevisionResult,
     TrendPostIdea,
     TrendReport,
@@ -152,6 +158,7 @@ from gemini_agent import (
     is_story_filename,
     normalize_hashtags,
     revise_post_proposal,
+    summarize_raw_video_for_trends,
     summarize_uploaded_resource,
 )
 from instagram_webhook import _process_comment_event
@@ -604,6 +611,7 @@ class NelHealthCoachBot(BillingBotMixin):
         self.cached_reopen_candidates: dict[str, dict[str, Any]] = {}
         self.notified_overdue_by_day: dict[str, set[str]] = {}
         self.cached_trend_ideas: list[TrendPostIdea] = []
+        self.cached_raw_video_ideas: list[RawVideoOpportunity] = []
         self.pending_ig_interactions: dict[str, IgInteractionSession] = {}
         self.awaiting_ig_reply_id: str | None = None
         self.awaiting_ig_reply_by_chat: dict[int, str] = {}
@@ -1952,6 +1960,11 @@ class NelHealthCoachBot(BillingBotMixin):
         if action == "script_idea":
             await self._answer_query(query)
             await self._handle_script_from_idea(query.message, target_id)
+            return
+
+        if action == "raw_idea":
+            await self._answer_query(query)
+            await self._handle_script_from_raw_idea(query.message, target_id)
             return
 
         if action in {
@@ -3965,12 +3978,50 @@ class NelHealthCoachBot(BillingBotMixin):
                 "Usa /pautas para ver las restantes."
             )
 
-    def _format_trend_report_html(self, report: TrendReport) -> str:
+    def _format_trend_report_html(
+        self,
+        report: TrendReport,
+        *,
+        sources_summary: str = "",
+    ) -> str:
         lines = [
             "📈 <b>Análisis de Tendencias e Ideas Virales (@nelhealthcoach)</b>",
-            "",
-            f"🌐 <b>Panorama actual en redes:</b>\n{html.escape(report.market_summary)}",
         ]
+        if sources_summary:
+            lines.append(f"📚 <i>Fuentes: {html.escape(sources_summary)}</i>")
+        lines.extend(
+            [
+                "",
+                f"🌐 <b>Panorama actual en redes:</b>\n{html.escape(report.market_summary)}",
+            ]
+        )
+        if report.weekly_insights_applied:
+            lines.append(
+                f"\n📊 <b>Qué dicen tus métricas semanales:</b>\n{html.escape(report.weekly_insights_applied)}"
+            )
+        if report.raw_video_opportunities:
+            lines.append("\n🎞️ <b>Ideas para tus Videos crudos (02. Videos crudos):</b>")
+            for idx, opp in enumerate(report.raw_video_opportunities, start=1):
+                cat_label = (
+                    "Pro Tip" if opp.post_category == "PRO_TIP" else "Principal"
+                )
+                rationale_line = (
+                    f"\n   📊 <b>Base métricas:</b> {html.escape(opp.stats_rationale)}"
+                    if opp.stats_rationale
+                    else ""
+                )
+                lines.append(
+                    f"\n<b>{idx}. <code>{html.escape(opp.file_name)}</code></b> — <i>{opp.suggested_format} · {cat_label}</i>\n"
+                    f"   🧩 <b>Contenido:</b> {html.escape(opp.content_detected)}\n"
+                    f"   🔥 <b>Ángulo tendencia:</b> {html.escape(opp.trend_angle)}\n"
+                    f"   🎯 <b>Gancho (3 seg):</b> {html.escape(opp.viral_hook)}\n"
+                    f"   ✂️ <b>Plan de edición:</b> {html.escape(opp.editing_plan)}"
+                    f"{rationale_line}"
+                )
+        if report.repurpose_from_publications:
+            lines.append("\n♻️ <b>Reaprovechar de Publicaciones (03. Publicaciones):</b>")
+            for idx, item in enumerate(report.repurpose_from_publications, start=1):
+                lines.append(f"{idx}. {html.escape(item)}")
         if report.viral_formats_to_replicate:
             lines.append("\n🎬 <b>Formatos virales replicables para ganar seguidores:</b>")
             for idx, fmt in enumerate(report.viral_formats_to_replicate, start=1):
@@ -3985,8 +4036,14 @@ class NelHealthCoachBot(BillingBotMixin):
                     else "Principal a cámara (Lun/Mié/Vie)"
                 )
                 tag_count = len(idea.hashtags.split())
+                extra_meta = ""
+                if idea.source_asset:
+                    extra_meta += f"📎 <b>Base:</b> {html.escape(idea.source_asset)}\n"
+                if idea.stats_rationale:
+                    extra_meta += f"📊 <b>Base métricas:</b> {html.escape(idea.stats_rationale)}\n"
                 lines.append(
                     f"\n<b>{idx}. {html.escape(idea.title)}</b> — <i>{cat_label}</i>\n"
+                    f"{extra_meta}"
                     f"🎯 <b>Gancho (3 seg):</b> {html.escape(idea.viral_hook)}\n"
                     f"🔥 <b>Por qué tiene fuerza:</b> {html.escape(idea.why_it_trends)}\n"
                     f"🎥 <b>Guía para grabarlo/replicarlo:</b> {html.escape(idea.recording_guide)}\n"
@@ -3994,6 +4051,112 @@ class NelHealthCoachBot(BillingBotMixin):
                     f"🏷️ <b>Hashtags ({tag_count}/{MAX_INSTAGRAM_HASHTAGS}):</b> {html.escape(idea.hashtags)}"
                 )
         return "\n".join(lines)
+
+    def _format_trend_report_doc_text(
+        self,
+        report: TrendReport,
+        *,
+        sources_summary: str = "",
+    ) -> str:
+        """Plain-text section appended to the weekly statistics Google Doc."""
+        lines = ["Tendencias e Ideas Concretas para Producción"]
+        if sources_summary:
+            lines.append(f"Fuentes analizadas: {sources_summary}")
+        lines.extend(["", f"Panorama actual en redes:\n{report.market_summary}"])
+
+        if report.weekly_insights_applied:
+            lines.append(f"\nQué dicen tus métricas semanales:\n{report.weekly_insights_applied}")
+
+        if report.raw_video_opportunities:
+            lines.append("\nIdeas para tus Videos crudos (02. Videos crudos):")
+            for idx, opp in enumerate(report.raw_video_opportunities, start=1):
+                cat_label = "Pro Tip" if opp.post_category == "PRO_TIP" else "Principal"
+                block = [
+                    f"{idx}. {opp.file_name} ({opp.suggested_format} · {cat_label})",
+                    f"   Contenido detectado: {opp.content_detected}",
+                    f"   Ángulo tendencia: {opp.trend_angle}",
+                    f"   Gancho (3 seg): {opp.viral_hook}",
+                    f"   Plan de edición: {opp.editing_plan}",
+                ]
+                if opp.stats_rationale:
+                    block.append(f"   Base métricas: {opp.stats_rationale}")
+                lines.append("\n".join(block))
+
+        if report.repurpose_from_publications:
+            lines.append("\nReaprovechar de Publicaciones (03. Publicaciones):")
+            for idx, item in enumerate(report.repurpose_from_publications, start=1):
+                lines.append(f"{idx}. {item}")
+
+        if report.viral_formats_to_replicate:
+            lines.append("\nFormatos virales replicables:")
+            for idx, fmt in enumerate(report.viral_formats_to_replicate, start=1):
+                lines.append(f"{idx}. {fmt}")
+
+        if report.new_post_ideas:
+            lines.append("\nNuevas pautas sugeridas para producción:")
+            for idx, idea in enumerate(report.new_post_ideas, start=1):
+                cat_label = (
+                    "Pro Tip (Mar/Jue/Sáb)"
+                    if idea.post_category == "PRO_TIP"
+                    else "Principal a cámara (Lun/Mié/Vie)"
+                )
+                block = [f"{idx}. {idea.title} — {cat_label}"]
+                if idea.source_asset:
+                    block.append(f"   Base: {idea.source_asset}")
+                if idea.stats_rationale:
+                    block.append(f"   Base métricas: {idea.stats_rationale}")
+                block.extend(
+                    [
+                        f"   Gancho (3 seg): {idea.viral_hook}",
+                        f"   Por qué funciona: {idea.why_it_trends}",
+                        f"   Guía de producción: {idea.recording_guide}",
+                        f"   Caption borrador: {idea.suggested_caption}",
+                        f"   Hashtags: {idea.hashtags}",
+                    ]
+                )
+                lines.append("\n".join(block))
+
+        return "\n".join(lines).strip()
+
+    def _build_trends_inline_markup(self) -> InlineKeyboardMarkup:
+        kb_rows: list[list[InlineKeyboardButton]] = []
+        raw_row: list[InlineKeyboardButton] = []
+        for idx, _opp in enumerate(self.cached_raw_video_ideas):
+            raw_row.append(
+                InlineKeyboardButton(
+                    f"✂️ Crudo {idx + 1}",
+                    callback_data=f"raw_idea:{idx}",
+                )
+            )
+            if len(raw_row) == 3:
+                kb_rows.append(raw_row)
+                raw_row = []
+        if raw_row:
+            kb_rows.append(raw_row)
+
+        script_row: list[InlineKeyboardButton] = []
+        for idx, _idea in enumerate(self.cached_trend_ideas):
+            script_row.append(
+                InlineKeyboardButton(
+                    f"📝 Guion {idx + 1}",
+                    callback_data=f"script_idea:{idx}",
+                )
+            )
+            if len(script_row) == 3:
+                kb_rows.append(script_row)
+                script_row = []
+        if script_row:
+            kb_rows.append(script_row)
+
+        kb_rows.append(
+            [
+                InlineKeyboardButton(
+                    "🔄 Actualizar sugerencias y tendencias",
+                    callback_data="trends:refresh",
+                )
+            ]
+        )
+        return InlineKeyboardMarkup(kb_rows)
 
     async def _collect_unpublished_guidelines(
         self,
@@ -4540,90 +4703,295 @@ class NelHealthCoachBot(BillingBotMixin):
 
         return detected_events
 
+    async def _build_raw_videos_trends_context(
+        self,
+        month_folder_id: str,
+        *,
+        status_msg: Any = None,
+        max_new_analyses: int = 5,
+        max_file_mb: int = 120,
+    ) -> tuple[str, int, int]:
+        """Return `(context_text, total_raw_count, analyzed_count)` using cached Gemini summaries."""
+        creds = self.settings.google_application_credentials
+        state_path = self.settings.state_file_path
+        raw_files = await asyncio.to_thread(list_raw_videos, month_folder_id, creds)
+        if not raw_files:
+            return "", 0, 0
+
+        catalog = await asyncio.to_thread(get_raw_video_catalog, state_path)
+        pending_new = []
+        for rf in raw_files:
+            fid = str(rf.get("id", ""))
+            sig = f"{rf.get('size', '')}:{rf.get('modifiedTime', '')}"
+            cached = catalog.get(fid)
+            if not cached or cached.get("version_signature") != sig or not cached.get("summary"):
+                pending_new.append(rf)
+
+        if pending_new and status_msg is not None:
+            to_analyze = min(len(pending_new), max_new_analyses)
+            try:
+                await status_msg.edit_text(
+                    f"🎞️ Analizando {to_analyze} video(s) crudo(s) nuevo(s) de Drive para /tendencias "
+                    "(el resumen se guarda en caché)..."
+                )
+            except Exception:
+                pass
+
+        analyzed_new = 0
+        for rf in pending_new:
+            if analyzed_new >= max_new_analyses:
+                break
+            fid = str(rf.get("id", ""))
+            fname = str(rf.get("name", fid))
+            size_bytes = int(rf.get("size") or 0)
+            sig = f"{rf.get('size', '')}:{rf.get('modifiedTime', '')}"
+            if size_bytes > max_file_mb * 1024 * 1024:
+                logger.info(
+                    "Video crudo '%s' (%.1f MB) supera límite de %d MB para resumen automático.",
+                    fname,
+                    size_bytes / (1024 * 1024),
+                    max_file_mb,
+                )
+                continue
+            tmp_path: Path | None = None
+            try:
+                tmp_path = await asyncio.to_thread(
+                    download_drive_file_to_temp,
+                    fid,
+                    fname,
+                    creds,
+                )
+                summary_obj = await asyncio.to_thread(
+                    summarize_raw_video_for_trends,
+                    tmp_path,
+                    fname,
+                    self.settings.gemini_api_key,
+                    self.settings.gemini_model,
+                )
+                entry = {
+                    "name": fname,
+                    "size": str(size_bytes),
+                    "modifiedTime": str(rf.get("modifiedTime", "")),
+                    "version_signature": sig,
+                    "summary": summary_obj.summary.strip(),
+                    "key_topics": summary_obj.key_topics.strip(),
+                    "has_presenter_on_camera": bool(summary_obj.has_presenter_on_camera),
+                    "suggested_angle": summary_obj.suggested_angle.strip(),
+                    "analyzed_at": datetime.now(timezone.utc).isoformat(),
+                }
+                await asyncio.to_thread(save_raw_video_summary, fid, entry, state_path)
+                catalog[fid] = entry
+                analyzed_new += 1
+            except Exception as exc:
+                logger.warning("No se pudo resumir video crudo '%s' (%s): %s", fname, fid, exc)
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+
+        lines: list[str] = []
+        analyzed_count = 0
+        for rf in raw_files:
+            fid = str(rf.get("id", ""))
+            fname = str(rf.get("name", fid))
+            size_mb = int(rf.get("size") or 0) / (1024 * 1024)
+            entry = catalog.get(fid)
+            if entry and entry.get("summary"):
+                analyzed_count += 1
+                presenter = "Manuel a cámara" if entry.get("has_presenter_on_camera") else "Sin presentador / B-roll"
+                lines.append(
+                    f"- {fname} ({size_mb:.1f} MB | {presenter})\n"
+                    f"  Contenido: {entry['summary']}\n"
+                    f"  Temas: {entry.get('key_topics', '')}\n"
+                    f"  Ángulo inicial: {entry.get('suggested_angle', '')}"
+                )
+            else:
+                lines.append(
+                    f"- {fname} ({size_mb:.1f} MB | sin resumen audiovisual aún)"
+                )
+        return "\n".join(lines), len(raw_files), analyzed_count
+
+    async def _gather_trends_context_and_report(
+        self,
+        *,
+        now: datetime,
+        month_folder_id: str | None = None,
+        guidelines_text: str | None = None,
+        weekly_reports_override: list[dict[str, str]] | None = None,
+        winning_insights_override: str | None = None,
+        status_msg: Any = None,
+        force_refresh: bool = False,
+        strategy_framework: str = "",
+    ) -> tuple[TrendReport, str]:
+        """Gather Drive + weekly report context and generate a connected `TrendReport`."""
+        year_str = now.strftime("%Y")
+        month_str = now.strftime("%m")
+        creds = self.settings.google_application_credentials
+
+        resolved_month_id = month_folder_id
+        if resolved_month_id is None:
+            try:
+                resolution = await asyncio.to_thread(
+                    ensure_current_month_folder,
+                    self.settings.drive_root_folder_id,
+                    year_str,
+                    month_str,
+                    creds,
+                    False,
+                )
+                resolved_month_id = resolution.folder_id
+            except Exception as exc:
+                logger.debug("Sin carpeta mensual para tendencias (%s/%s): %s", year_str, month_str, exc)
+                resolved_month_id = None
+
+        resolved_guidelines = guidelines_text or ""
+        publications_context = ""
+        raw_videos_context = ""
+        weekly_reports_context = ""
+        pub_count = 0
+        raw_total = 0
+        raw_analyzed = 0
+        reports_count = 0
+
+        if resolved_month_id:
+            if guidelines_text is None:
+                try:
+                    resolved_guidelines = await asyncio.to_thread(
+                        get_monthly_guidelines,
+                        resolved_month_id,
+                        creds,
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "Sin pautas previas para contexto de tendencias (%s/%s): %s",
+                        year_str,
+                        month_str,
+                        exc,
+                    )
+
+            try:
+                media_files = await asyncio.to_thread(
+                    list_month_media_files,
+                    resolved_month_id,
+                    creds,
+                )
+                state = await asyncio.to_thread(load_state, self.settings.state_file_path)
+                publications_context = summarize_publications_inventory(media_files, state)
+                pub_count = len(media_files)
+            except Exception as exc:
+                logger.debug("No se pudo listar Publicaciones para tendencias: %s", exc)
+
+            try:
+                raw_videos_context, raw_total, raw_analyzed = await self._build_raw_videos_trends_context(
+                    resolved_month_id,
+                    status_msg=status_msg,
+                )
+            except Exception as exc:
+                logger.debug("No se pudo revisar Videos crudos para tendencias: %s", exc)
+
+        recent_reports = weekly_reports_override
+        if recent_reports is None and resolved_month_id:
+            try:
+                recent_reports = await asyncio.to_thread(
+                    collect_recent_weekly_reports,
+                    self.settings.drive_root_folder_id,
+                    resolved_month_id,
+                    year_str,
+                    month_str,
+                    4,
+                    creds,
+                )
+            except Exception as exc:
+                logger.debug("No se pudieron leer informes semanales para tendencias: %s", exc)
+                recent_reports = []
+
+        if recent_reports:
+            reports_count = len(recent_reports)
+            blocks: list[str] = []
+            for rep in recent_reports:
+                label = rep.get("label") or rep.get("title") or "Informe semanal"
+                title = rep.get("title") or ""
+                body = str(rep.get("text") or "").strip()
+                if len(body) > 2800:
+                    body = body[:2800] + "\n...[recortado]"
+                blocks.append(f"--- {label} ({title}) ---\n{body}")
+            weekly_reports_context = "\n\n".join(blocks)
+
+        perf_memory = winning_insights_override
+        if perf_memory is None:
+            try:
+                mem_data = await asyncio.to_thread(get_performance_memory, self.settings.state_file_path)
+                perf_memory = str(mem_data.get("winning_insights", "")).strip()
+            except Exception:
+                perf_memory = ""
+        else:
+            perf_memory = perf_memory.strip()
+
+        # Hook limpio para conectar el framework estratégico de Manuel cuando esté listo.
+        effective_framework = strategy_framework.strip()
+
+        source_parts: list[str] = []
+        if resolved_guidelines:
+            source_parts.append("Pautas")
+        if raw_total:
+            source_parts.append(f"{raw_total} crudos ({raw_analyzed} analizados)")
+        if pub_count:
+            source_parts.append(f"{pub_count} publicaciones")
+        if reports_count:
+            source_parts.append(f"{reports_count} informes semanales")
+        if effective_framework:
+            source_parts.append("Framework Manuel")
+        sources_summary = " · ".join(source_parts)
+
+        trend_report = await asyncio.to_thread(
+            generate_trend_ideas,
+            resolved_guidelines,
+            now,
+            self.settings.gemini_api_key,
+            self.settings.gemini_model,
+            force_refresh,
+            perf_memory,
+            raw_videos_context=raw_videos_context,
+            publications_context=publications_context,
+            weekly_reports_context=weekly_reports_context,
+            strategy_framework=effective_framework,
+        )
+        self.cached_trend_ideas = list(trend_report.new_post_ideas)
+        self.cached_raw_video_ideas = list(trend_report.raw_video_opportunities)
+        return trend_report, sources_summary
+
     async def _run_trends_analysis(
         self,
         *,
         reply_target: Any = None,
         force_refresh: bool = False,
+        strategy_framework: str = "",
     ) -> None:
+        status_msg = None
         if reply_target is not None:
-            await reply_target.reply_text(
-                "🌐 Analizando tendencias actuales en Instagram Reels, TikTok y Shorts para sugerir nuevas ideas..."
+            status_msg = await reply_target.reply_text(
+                "🌐 Revisando Pautas, Videos crudos, Publicaciones, Estadísticas y tendencias actuales..."
             )
         now = self._get_reference_now()
-        year_str = now.strftime("%Y")
-        month_str = now.strftime("%m")
-        creds = self.settings.google_application_credentials
-
-        guidelines_text = ""
         try:
-            resolution = await asyncio.to_thread(
-                ensure_current_month_folder,
-                self.settings.drive_root_folder_id,
-                year_str,
-                month_str,
-                creds,
-                False,
+            report, sources_summary = await self._gather_trends_context_and_report(
+                now=now,
+                status_msg=status_msg,
+                force_refresh=force_refresh,
+                strategy_framework=strategy_framework,
             )
-            if resolution.folder_id:
-                guidelines_text = await asyncio.to_thread(
-                    get_monthly_guidelines,
-                    resolution.folder_id,
-                    creds,
-                )
-        except Exception as exc:
-            logger.debug("Sin pautas previas para contexto de tendencias (%s/%s): %s", year_str, month_str, exc)
-
-        perf_memory = ""
-        try:
-            mem_data = await asyncio.to_thread(get_performance_memory, self.settings.state_file_path)
-            perf_memory = str(mem_data.get("winning_insights", "")).strip()
-        except Exception:
-            perf_memory = ""
-
-        try:
-            report = await asyncio.to_thread(
-                generate_trend_ideas,
-                guidelines_text,
-                now,
-                self.settings.gemini_api_key,
-                self.settings.gemini_model,
-                force_refresh,
-                perf_memory,
-            )
-            self.cached_trend_ideas = list(report.new_post_ideas)
-            report_html = self._format_trend_report_html(report)
-
-            kb_rows: list[list[InlineKeyboardButton]] = []
-            script_row: list[InlineKeyboardButton] = []
-            for idx, idea in enumerate(self.cached_trend_ideas):
-                script_row.append(
-                    InlineKeyboardButton(
-                        f"📝 Guion {idx + 1}",
-                        callback_data=f"script_idea:{idx}",
-                    )
-                )
-                if len(script_row) == 3:
-                    kb_rows.append(script_row)
-                    script_row = []
-            if script_row:
-                kb_rows.append(script_row)
-
-            kb_rows.append(
-                [
-                    InlineKeyboardButton(
-                        "🔄 Actualizar sugerencias y tendencias",
-                        callback_data="trends:refresh",
-                    )
-                ]
+            report_html = self._format_trend_report_html(
+                report,
+                sources_summary=sources_summary,
             )
             await self._send_long_html_message(
                 report_html,
-                reply_markup=InlineKeyboardMarkup(kb_rows),
+                reply_markup=self._build_trends_inline_markup(),
             )
         except Exception as exc:
             logger.exception("Error generando reporte de tendencias: %s", exc)
             await self.notify_error(f"Error analizando tendencias de redes sociales: {exc}")
+        finally:
+            await self._safe_delete_message_obj(status_msg)
 
     async def _generate_and_send_script(self, topic_or_idea: str) -> None:
         now = self._get_reference_now()
@@ -4739,6 +5107,35 @@ class NelHealthCoachBot(BillingBotMixin):
         except Exception as exc:
             logger.exception("Error generando guion desde idea %s: %s", idx_str, exc)
             await self.notify_error(f"Error generando guion: {exc}")
+
+    async def _handle_script_from_raw_idea(self, reply_target: Any, idx_str: str) -> None:
+        try:
+            idx = int(idx_str)
+            opp = self.cached_raw_video_ideas[idx]
+        except (ValueError, IndexError):
+            await self._send_admin_message(
+                "⚠️ Esa sugerencia de video crudo ya expiró. Usa /tendencias para actualizar."
+            )
+            return
+
+        if reply_target is not None:
+            await reply_target.reply_text(
+                f"✂️ Redactando guion/plan de edición para: {opp.file_name}..."
+            )
+        topic = (
+            f"Basado en video crudo existente: {opp.file_name}\n"
+            f"Contenido real: {opp.content_detected}\n"
+            f"Formato: {opp.suggested_format} ({opp.post_category})\n"
+            f"Ángulo tendencia: {opp.trend_angle}\n"
+            f"Gancho 3s: {opp.viral_hook}\n"
+            f"Plan de edición: {opp.editing_plan}\n"
+            f"Base métricas: {opp.stats_rationale}"
+        )
+        try:
+            await self._generate_and_send_script(topic)
+        except Exception as exc:
+            logger.exception("Error generando guion desde video crudo %s: %s", idx_str, exc)
+            await self.notify_error(f"Error generando guion de video crudo: {exc}")
 
     async def generate_and_save_weekly_report(
         self,
@@ -4873,6 +5270,39 @@ class NelHealthCoachBot(BillingBotMixin):
             self.settings.state_file_path,
         )
 
+        # Opción A: evaluar tendencias conectadas y anexar ideas concretas al mismo informe semanal.
+        trends_report: TrendReport | None = None
+        trends_sources_summary = ""
+        full_report_text = report.report_document_text
+        try:
+            combined_weekly_reports = list(previous_reports[-3:]) + [
+                {
+                    "label": f"{month_str}/{year_str} - Semana {week_num} (actual)",
+                    "title": report_title,
+                    "text": report.report_document_text,
+                }
+            ]
+            trends_report, trends_sources_summary = await self._gather_trends_context_and_report(
+                now=now,
+                month_folder_id=month_folder_id,
+                guidelines_text=guidelines_text,
+                weekly_reports_override=combined_weekly_reports,
+                winning_insights_override=report.winning_insights,
+                force_refresh=True,
+            )
+            trends_doc_section = self._format_trend_report_doc_text(
+                trends_report,
+                sources_summary=trends_sources_summary,
+            )
+            if trends_doc_section:
+                full_report_text = f"{report.report_document_text.rstrip()}\n\n{trends_doc_section}"
+        except Exception as trends_exc:
+            logger.warning(
+                "No se pudo anexar el análisis de tendencias al informe semanal (%s): %s",
+                report_title,
+                trends_exc,
+            )
+
         charts: list[tuple[str, str, bytes]] = []
         try:
             charts = await asyncio.to_thread(
@@ -4897,18 +5327,23 @@ class NelHealthCoachBot(BillingBotMixin):
             if charts
             else ""
         )
+        trends_note = (
+            "\n🌐 <b>Tendencias e ideas de producción:</b> incluidas en el informe"
+            if trends_report is not None
+            else ""
+        )
         extra_note = (
             f"\n📅 <i>Incluye Resumen Mensual Consolidado de {month_label}.</i>"
             if is_month_end
             else ""
-        ) + captures_note + charts_note
+        ) + captures_note + charts_note + trends_note
 
         try:
             doc_id, created = await asyncio.to_thread(
                 create_or_update_google_doc,
                 stats_folder_id,
                 report_title,
-                report.report_document_text,
+                full_report_text,
                 (
                     "Resumen",
                     "RESUMEN MENSUAL",
@@ -4919,6 +5354,13 @@ class NelHealthCoachBot(BillingBotMixin):
                     "TikTok:",
                     "Ganadores:",
                     "Recomendaciones:",
+                    "Tendencias e Ideas Concretas para Producción",
+                    "Panorama actual en redes:",
+                    "Qué dicen tus métricas semanales:",
+                    "Ideas para tus Videos crudos",
+                    "Reaprovechar de Publicaciones",
+                    "Formatos virales replicables:",
+                    "Nuevas pautas sugeridas para producción:",
                 ),
                 creds,
                 charts or None,
@@ -4932,7 +5374,7 @@ class NelHealthCoachBot(BillingBotMixin):
             await self._broadcast_admin_photos(charts)
             safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", report_title).strip("_") or "informe_semanal"
             doc_sent = await self._broadcast_admin_document(
-                document_bytes=report.report_document_text.encode("utf-8"),
+                document_bytes=full_report_text.encode("utf-8"),
                 filename=f"{safe_name}.txt",
                 caption=f"📊 <b>{html.escape(report_title)}</b> (respaldo local por error de Drive)",
             )
@@ -4952,12 +5394,20 @@ class NelHealthCoachBot(BillingBotMixin):
             ]
             if not doc_sent:
                 msg_parts.append("📄 <b>Informe completo:</b>")
-                raw_text = report.report_document_text.strip()
+                raw_text = full_report_text.strip()
                 step = 3200
                 for start in range(0, len(raw_text), step):
                     chunk_plain = raw_text[start : start + step]
                     msg_parts.append(f"<pre>{html.escape(chunk_plain)}</pre>")
             await self._send_long_html_message("\n\n".join(msg_parts))
+            if trends_report is not None:
+                await self._send_long_html_message(
+                    self._format_trend_report_html(
+                        trends_report,
+                        sources_summary=trends_sources_summary,
+                    ),
+                    reply_markup=self._build_trends_inline_markup(),
+                )
             return
 
         doc_url = f"https://docs.google.com/document/d/{doc_id}/edit"
@@ -4976,6 +5426,14 @@ class NelHealthCoachBot(BillingBotMixin):
             f"🔗 <a href=\"{doc_url}\">Abrir informe en Google Docs</a>\n"
             f"📂 <a href=\"{folder_url}\">Abrir carpeta {html.escape(STATISTICS_FOLDER_NAME)}</a>"
         )
+        if trends_report is not None:
+            await self._send_long_html_message(
+                self._format_trend_report_html(
+                    trends_report,
+                    sources_summary=trends_sources_summary,
+                ),
+                reply_markup=self._build_trends_inline_markup(),
+            )
 
     async def cmd_start(
         self,

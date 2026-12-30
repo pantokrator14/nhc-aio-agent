@@ -64,8 +64,6 @@ FINANCE_FOLDER_NAME = "01. Finanzas"
 RAW_VIDEOS_FOLDER_NAME = "02. Videos crudos"
 PUBLICATIONS_FOLDER_NAME = "03. Publicaciones"
 STATISTICS_FOLDER_NAME = "04. Estadísticas de Redes sociales"
-TEMPLATES_FOLDER_NAME = "05. Plantillas"
-VIDEO_TEMPLATES_FOLDER_NAME = "06. Plantillas de video"
 _PUBLICATIONS_FOLDER_NAMES = {"publicaciones", "publicaciones finales"}
 _STATISTICS_FOLDER_NAMES = {
     "estadistica",
@@ -438,6 +436,7 @@ def _empty_state() -> dict[str, Any]:
         "invoices": {},
         "monthly_reports": {},
         "ui_messages": {},
+        "raw_video_catalog": {},
     }
 
 
@@ -522,6 +521,11 @@ def _normalize_state_shape(data: Any) -> dict[str, Any]:
         "ui_messages": (
             data["ui_messages"]
             if isinstance(data.get("ui_messages"), dict)
+            else {}
+        ),
+        "raw_video_catalog": (
+            data["raw_video_catalog"]
+            if isinstance(data.get("raw_video_catalog"), dict)
             else {}
         ),
     }
@@ -966,6 +970,35 @@ def save_performance_memory(
         merged = dict(existing) if isinstance(existing, dict) else {}
         merged.update(memory_data)
         state["performance_memory"] = merged
+        _save_state_unlocked(state, path)
+
+
+def get_raw_video_catalog(state_path: Path | str | None = None) -> dict[str, dict[str, Any]]:
+    """Return cached raw video summaries stored in `state.json`."""
+    state = load_state(state_path)
+    cat = state.get("raw_video_catalog")
+    if not isinstance(cat, dict):
+        return {}
+    return {str(k): dict(v) for k, v in cat.items() if isinstance(v, dict)}
+
+
+def save_raw_video_summary(
+    file_id: str,
+    entry: dict[str, Any],
+    state_path: Path | str | None = None,
+) -> None:
+    """Persist a cached multimodal summary for a file in `02. Videos crudos`."""
+    path = _get_state_path(state_path)
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            state = _empty_state()
+        cat = state.get("raw_video_catalog")
+        if not isinstance(cat, dict):
+            cat = {}
+            state["raw_video_catalog"] = cat
+        cat[str(file_id)] = dict(entry)
         _save_state_unlocked(state, path)
 
 
@@ -1552,16 +1585,6 @@ def ensure_current_month_folder(
                     normalized_month,
                     struct_exc,
                 )
-            if is_numbered_era:
-                try:
-                    ensure_template_subfolders(month_folder_id, credentials_path=creds_path)
-                except Exception as tpl_exc:
-                    logger.debug(
-                        "No se pudo completar subcarpetas de Plantillas en %s/%s: %s",
-                        normalized_year,
-                        normalized_month,
-                        tpl_exc,
-                    )
 
         logger.debug(
             "Carpeta mensual resuelta: %s/%s -> %s (created=%s)",
@@ -1749,30 +1772,6 @@ def _is_publications_folder_name(name: str) -> bool:
     return _strip_folder_number_prefix(name) in _PUBLICATIONS_FOLDER_NAMES
 
 
-def ensure_template_subfolders(
-    month_folder_id: str,
-    credentials_path: Path | str | None = None,
-) -> dict[str, str]:
-    """Ensure `05. Plantillas` and `06. Plantillas de video` exist inside `YYYY/MM`."""
-    service = _get_drive_client(credentials_path)
-    templates_id, _ = _find_or_create_subfolder_ci(
-        service,
-        month_folder_id,
-        {"plantilla", "plantillas"},
-        TEMPLATES_FOLDER_NAME,
-    )
-    video_templates_id, _ = _find_or_create_subfolder_ci(
-        service,
-        month_folder_id,
-        {"plantilla de video", "plantillas de video"},
-        VIDEO_TEMPLATES_FOLDER_NAME,
-    )
-    return {
-        "plantillas": templates_id,
-        "plantillas_video": video_templates_id,
-    }
-
-
 def ensure_month_structure(
     month_folder_id: str,
     credentials_path: Path | str | None = None,
@@ -1923,6 +1922,75 @@ def list_pending_files(
         len(pending),
     )
     return pending
+
+
+def list_raw_videos(
+    month_folder_id: str,
+    credentials_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """List video files stored inside `02. Videos crudos` of `month_folder_id` (if present)."""
+    raw_exts = {".mp4", ".mov", ".m4v", ".webm"}
+    try:
+        service = _get_drive_client(credentials_path)
+        children = _list_folder_children_media(service, month_folder_id)
+        raw_folder = next(
+            (
+                item
+                for item in children
+                if item.get("mimeType") == GOOGLE_FOLDER_MIME_TYPE
+                and _strip_folder_number_prefix(str(item.get("name", ""))) in {"videos crudos", "video crudo"}
+            ),
+            None,
+        )
+        if raw_folder is None:
+            return []
+
+        raw_items = _list_folder_children_media(service, str(raw_folder["id"]))
+        videos: list[dict[str, Any]] = []
+        for item in raw_items:
+            mime = str(item.get("mimeType", "")).lower()
+            if mime == GOOGLE_FOLDER_MIME_TYPE:
+                continue
+            name = str(item.get("name", ""))
+            ext = Path(name).suffix.lower()
+            if mime.startswith("video/") or ext in raw_exts:
+                videos.append(item)
+        return videos
+    except HttpError as exc:
+        raise DriveServiceError(
+            f"Error de Google Drive al listar videos crudos en {month_folder_id}: {exc}"
+        ) from exc
+
+
+def summarize_publications_inventory(
+    media_files: list[dict[str, Any]],
+    state: dict[str, Any] | None = None,
+) -> str:
+    """Format a compact status inventory of `03. Publicaciones` for Gemini trends prompts."""
+    if not media_files:
+        return ""
+    recorded_files = (state or {}).get("files", {}) if isinstance(state, dict) else {}
+    lines: list[str] = []
+    for item in media_files:
+        fid = str(item.get("id", ""))
+        name = str(item.get("name", fid)).strip()
+        is_carousel = bool(item.get("is_carousel"))
+        slide_count = len(item.get("carousel_items") or []) if is_carousel else 0
+        local_status = str((recorded_files.get(fid) or {}).get("status", "")).upper()
+        drive_status = str((item.get("appProperties") or {}).get("status", "")).lower()
+        if local_status == "PUBLISHED" or drive_status == "published":
+            status_label = "PUBLICADO"
+        elif local_status == "APPROVED":
+            status_label = "APROBADO/EN COLA"
+        elif local_status == "ALREADY_IN_GUIDELINES":
+            status_label = "EN PAUTAS (PENDIENTE)"
+        elif local_status == "DISCARDED":
+            status_label = "DESCARTADO"
+        else:
+            status_label = "LISTO SIN PAUTA/PENDIENTE"
+        kind_tag = f" [CARRUSEL {slide_count} slides]" if is_carousel else ""
+        lines.append(f"- {name}{kind_tag} — {status_label}")
+    return "\n".join(lines)
 
 
 def set_temp_public_link(
@@ -4433,7 +4501,15 @@ def _find_or_create_subfolder_ci(
         f"list_subfolders_ci({parent_id})",
     )
     norm_candidates = {_strip_folder_number_prefix(c) for c in candidate_names}
-    for folder in response.get("files", []):
+    default_norm = _normalize_match_text(default_name)
+    default_stripped = _strip_folder_number_prefix(default_name)
+    folders = response.get("files", [])
+    # Prefer canonical exact match (e.g. `04. Estadísticas de Redes sociales`) over shorter aliases.
+    for folder in folders:
+        raw_name = str(folder.get("name", ""))
+        if _normalize_match_text(raw_name) == default_norm or _strip_folder_number_prefix(raw_name) == default_stripped:
+            return str(folder["id"]), False
+    for folder in folders:
         raw_name = str(folder.get("name", ""))
         if _normalize_match_text(raw_name) in norm_candidates or _strip_folder_number_prefix(raw_name) in norm_candidates:
             return str(folder["id"]), False
@@ -5117,6 +5193,105 @@ def collect_previous_weekly_reports(
         logger.warning("No se pudieron leer informes semanales previos: %s", exc)
 
     return collected
+
+
+def collect_recent_weekly_reports(
+    root_folder_id: str,
+    month_folder_id: str,
+    year_str: str,
+    month_str: str,
+    max_reports: int = 4,
+    credentials_path: Path | str | None = None,
+) -> list[dict[str, str]]:
+    """Collect up to `max_reports` most recent weekly statistics reports (current + prior months)."""
+    limit = max(1, int(max_reports))
+    all_reports: list[dict[str, str]] = []
+    try:
+        service = _get_drive_client(credentials_path)
+        year = int(year_str)
+        month = int(month_str)
+        target_month_id: str | None = month_folder_id
+
+        for offset in range(3):
+            if offset > 0:
+                month -= 1
+                if month < 1:
+                    month = 12
+                    year -= 1
+                prev_year_id = _find_subfolder_id(service, root_folder_id, str(year))
+                if not prev_year_id:
+                    continue
+                target_month_id = _find_subfolder_id(service, prev_year_id, f"{month:02d}")
+                if not target_month_id:
+                    continue
+
+            if not target_month_id:
+                continue
+
+            stats_resp = _execute_with_retry(
+                service.files().list(
+                    q=(
+                        f"'{target_month_id}' in parents "
+                        f"and mimeType = '{GOOGLE_FOLDER_MIME_TYPE}' "
+                        "and trashed = false"
+                    ),
+                    spaces="drive",
+                    corpora="allDrives",
+                    fields="files(id, name)",
+                    pageSize=50,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                ),
+                f"find_recent_stats({year}/{month:02d})",
+            )
+            stats_folders = [
+                f
+                for f in stats_resp.get("files", [])
+                if _is_statistics_folder_name(str(f.get("name", "")))
+            ]
+            # Prefer canonical name match if duplicates ever exist
+            stats_folders.sort(
+                key=lambda f: 0
+                if _strip_folder_number_prefix(str(f.get("name", "")))
+                == _strip_folder_number_prefix(STATISTICS_FOLDER_NAME)
+                else 1
+            )
+            month_reports: list[dict[str, str]] = []
+            for sf in stats_folders:
+                sf_id = str(sf["id"])
+                direct = _read_reports_in_week_folder(
+                    service,
+                    sf_id,
+                    f"{month:02d}/{year}",
+                    credentials_path=credentials_path,
+                )
+                for rep in _sort_direct_reports_chronologically(direct):
+                    w_num = _extract_report_week_number(str(rep.get("title", "")))
+                    rep_copy = dict(rep)
+                    if w_num is not None:
+                        rep_copy["label"] = f"{month:02d}/{year} - Semana {w_num}"
+                    month_reports.append(rep_copy)
+
+                for w_num, w_id, w_name in _list_week_subfolders(service, sf_id):
+                    month_reports.extend(
+                        _read_reports_in_week_folder(
+                            service,
+                            w_id,
+                            f"{month:02d}/{year} - {w_name}",
+                            credentials_path=credentials_path,
+                        )
+                    )
+
+            if month_reports:
+                all_reports = month_reports + all_reports
+                if len(all_reports) >= limit:
+                    break
+    except Exception as exc:
+        logger.warning("No se pudieron leer informes semanales recientes: %s", exc)
+
+    if len(all_reports) > limit:
+        return all_reports[-limit:]
+    return all_reports
 
 
 @dataclass(frozen=True, slots=True)

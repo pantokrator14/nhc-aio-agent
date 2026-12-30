@@ -45,7 +45,6 @@ from drive_service import (
     _strip_folder_number_prefix,
     _utf16_len,
     ensure_month_structure,
-    ensure_template_subfolders,
     load_state,
 )
 
@@ -908,16 +907,6 @@ def ensure_month_billing_structure(
                     normalized_year,
                     normalized_month,
                     struct_exc,
-                )
-            try:
-                if (int(normalized_year), int(normalized_month)) >= (2026, 11):
-                    ensure_template_subfolders(month_folder_id, credentials_path=creds_path)
-            except Exception as tpl_exc:
-                logger.debug(
-                    "No se pudo completar subcarpetas de Plantillas en %s/%s: %s",
-                    normalized_year,
-                    normalized_month,
-                    tpl_exc,
                 )
 
         finance_folder_id, created_finance, created_categories, category_folders = (
