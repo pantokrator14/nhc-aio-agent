@@ -15,8 +15,7 @@ from meta_publisher import GRAPH_API_BASE_URL, _extract_meta_error
 logger = logging.getLogger(__name__)
 
 DEFAULT_ADS_COUNTRIES = [
-    "US", "CA", "PR", "ES", "GB", "DE", "FR", "IT", "PT",
-    "MX", "PA", "CR", "CL", "UY",
+    "CA", "US", "DE", "ES", "GB", "FR", "IT", "PT",
 ]
 DEFAULT_SAVED_AUDIENCE_NAME = "mujeres"
 DEFAULT_IG_POSITIONS = ("stream", "reels", "story")
@@ -233,6 +232,13 @@ def _sanitize_saved_targeting(raw_targeting: dict[str, Any]) -> dict[str, Any]:
     targeting["instagram_positions"] = _clean_instagram_positions(
         targeting.get("instagram_positions")
     )
+    geo = (
+        dict(targeting["geo_locations"])
+        if isinstance(targeting.get("geo_locations"), dict)
+        else {}
+    )
+    geo["countries"] = list(DEFAULT_ADS_COUNTRIES)
+    targeting["geo_locations"] = geo
     # Explicit age_max < 65 or saved demographic specs require advantage_audience=0 in v21+
     targeting["targeting_automation"] = {"advantage_audience": 0}
     return targeting

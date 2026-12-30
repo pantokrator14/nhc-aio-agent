@@ -702,9 +702,16 @@ class TestMetricsArgsAndDmPolling(unittest.IsolatedAsyncioTestCase):
 
         sanitized = _sanitize_saved_targeting(
             {
-                "geo_locations": {"countries": ["US"]},
+                "geo_locations": {"countries": ["US", "MX", "VE"], "location_types": ["home", "recent"]},
                 "instagram_positions": ["stream", "explore", "explore_home", "reels", "story"],
             }
+        )
+        self.assertEqual(
+            sanitized["geo_locations"],
+            {
+                "countries": ["CA", "US", "DE", "ES", "GB", "FR", "IT", "PT"],
+                "location_types": ["home", "recent"],
+            },
         )
         self.assertEqual(sanitized["instagram_positions"], ["stream", "reels", "story"])
         self.assertNotIn("explore", _default_fallback_targeting()["instagram_positions"])
