@@ -18,6 +18,7 @@ from telegram.ext import ApplicationBuilder, ContextTypes
 
 from config import ConfigurationError, Settings, load_settings
 from drive_service import (
+    carryover_scheduled_entries_to_new_month_doc,
     create_monthly_guidelines_doc,
     ensure_current_month_folder,
     ensure_month_structure,
@@ -208,6 +209,30 @@ async def run_monthly_drive_review(
                     year_str,
                     month_str,
                     rollover_exc,
+                )
+
+            try:
+                copied_entries = await asyncio.to_thread(
+                    carryover_scheduled_entries_to_new_month_doc,
+                    root_folder_id=settings.drive_root_folder_id,
+                    new_month_folder_id=month_folder_id,
+                    year_str=year_str,
+                    month_str=month_str,
+                    credentials_path=settings.google_application_credentials,
+                    default_tz=settings.tzinfo,
+                )
+                if copied_entries:
+                    copied_preview = ", ".join(html.escape(h) for h in copied_entries[:10])
+                    rollover_summary += (
+                        f"\n📝 <b>Pautas programadas para {year_str}/{month_str} reflejadas también en este mes:</b> "
+                        f"<b>{len(copied_entries)}</b> ({copied_preview})."
+                    )
+            except Exception as carry_exc:
+                logger.warning(
+                    "No se pudieron copiar pautas programadas del mes anterior a %s/%s: %s",
+                    year_str,
+                    month_str,
+                    carry_exc,
                 )
 
             pub_folder_id = month_dirs.get("publicaciones") or month_folder_id

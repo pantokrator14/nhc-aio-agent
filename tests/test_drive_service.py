@@ -1141,6 +1141,71 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
             ]
             self.assertEqual(trashed_calls, ["tmp_img_1", "tmp_img_2", "tmp_img_3"])
 
+    def test_carryover_scheduled_entries_to_new_month_doc_only_copies_future_month_unpublished(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sa_path = _write_sa_json(Path(tmpdir))
+            prev_doc = (
+                "18. Piel chocolate [PUBLICADO]\n"
+                "Fecha: Lunes 28/12/2026\n"
+                "Horario: 08:00 hrs\n"
+                "Caption: Ya publicada.\n\n"
+                "19. Año nuevo en diciembre\n"
+                "Fecha: Miércoles 30/12/2026\n"
+                "Horario: 12:30 hrs\n"
+                "Caption: Sigue siendo diciembre.\n\n"
+                "20. Arranca enero 2027\n"
+                "Fecha: Viernes 01/01/2027\n"
+                "Horario: 08:00 hrs\n"
+                "Pauta en Meta Ads: No\n"
+                "Título / Gancho: Empieza fuerte\n"
+                "Caption: Nos vemos en enero.\n"
+                "Hashtags: #NelHealthCoach #Salud #Habitos #Energia #Bienestar\n\n"
+                "21. Ya estaba en enero\n"
+                "Fecha: Lunes 04/01/2027\n"
+                "Horario: 08:00 hrs\n"
+                "Caption: Duplicado a ignorar.\n"
+            )
+            new_doc = (
+                "21. Ya estaba en enero\n"
+                "Fecha: Lunes 04/01/2027\n"
+                "Horario: 08:00 hrs\n"
+                "Caption: Duplicado a ignorar.\n"
+            )
+            with patch.object(
+                drive_service,
+                "ensure_current_month_folder",
+                return_value=drive_service.MonthFolderResolution("m_2026_12", False),
+            ), patch.object(
+                drive_service,
+                "get_monthly_doc_metadata",
+                return_value={"id": "doc_2027_01", "name": "Pautas"},
+            ), patch.object(
+                drive_service,
+                "get_monthly_guidelines",
+                return_value=prev_doc,
+            ), patch.object(
+                drive_service,
+                "get_guidelines_text",
+                return_value=new_doc,
+            ), patch.object(
+                drive_service,
+                "append_entry_to_monthly_doc",
+            ) as mock_append:
+                copied = drive_service.carryover_scheduled_entries_to_new_month_doc(
+                    root_folder_id="root_1",
+                    new_month_folder_id="m_2027_01",
+                    year_str="2027",
+                    month_str="01",
+                    credentials_path=sa_path,
+                )
+
+            self.assertEqual(copied, ["20. Arranca enero 2027"])
+            mock_append.assert_called_once()
+            passed_lines = mock_append.call_args.kwargs["entry_lines"]
+            self.assertEqual(passed_lines[0], "20. Arranca enero 2027")
+            self.assertIn("Fecha: Viernes 01/01/2027", passed_lines)
+            self.assertTrue(mock_append.call_args.kwargs["sort_chronologically"])
+
 
 if __name__ == "__main__":
     unittest.main()

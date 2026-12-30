@@ -2370,6 +2370,102 @@ def move_unpublished_media_from_previous_month(
     )
 
 
+def carryover_scheduled_entries_to_new_month_doc(
+    *,
+    root_folder_id: str,
+    new_month_folder_id: str,
+    year_str: str,
+    month_str: str,
+    credentials_path: Path | str | None = None,
+    default_tz: tzinfo | None = None,
+) -> list[str]:
+    """Copy entries from previous month's `Pautas` doc scheduled in `YYYY/MM` into the new month's doc.
+
+    Leaves the original entries untouched in the previous month's `Pautas` doc so cross-month
+    week posts (e.g. approved in 2026/12 for 01/01/2027) appear cleanly in both documents.
+    """
+    try:
+        year = int(year_str)
+        month = int(month_str)
+    except ValueError:
+        return []
+
+    prev_year = year - 1 if month == 1 else year
+    prev_month = 12 if month == 1 else month - 1
+    prev_year_str = f"{prev_year:04d}"
+    prev_month_str = f"{prev_month:02d}"
+
+    prev_res = ensure_current_month_folder(
+        root_folder_id=root_folder_id,
+        year_str=prev_year_str,
+        month_str=prev_month_str,
+        credentials_path=credentials_path,
+        create_if_missing=False,
+    )
+    if not prev_res.folder_id:
+        return []
+
+    new_doc_meta = get_monthly_doc_metadata(
+        new_month_folder_id,
+        credentials_path=credentials_path,
+    )
+    if not new_doc_meta:
+        return []
+
+    try:
+        prev_guidelines = get_monthly_guidelines(
+            prev_res.folder_id,
+            credentials_path=credentials_path,
+        )
+    except DriveServiceError:
+        return []
+
+    try:
+        new_guidelines = get_guidelines_text(
+            str(new_doc_meta["id"]),
+            credentials_path=credentials_path,
+        )
+    except DriveServiceError:
+        new_guidelines = ""
+
+    tz = default_tz or resolve_timezone()
+    existing_headers = {
+        _normalize_match_text(_strip_published_marker(e.header))
+        for e in parse_guidelines_entries(new_guidelines, default_tz=tz)
+    }
+    copied_headers: list[str] = []
+    for entry in parse_guidelines_entries(prev_guidelines, default_tz=tz):
+        if entry.is_marked_published or entry.scheduled_dt is None:
+            continue
+        if (entry.scheduled_dt.year, entry.scheduled_dt.month) != (year, month):
+            continue
+        norm_hdr = _normalize_match_text(_strip_published_marker(entry.header))
+        if norm_hdr in existing_headers:
+            continue
+        entry_lines = [ln for ln in entry.raw_block.splitlines()]
+        if not entry_lines:
+            continue
+        append_entry_to_monthly_doc(
+            doc_id=str(new_doc_meta["id"]),
+            entry_lines=entry_lines,
+            credentials_path=credentials_path,
+            sort_chronologically=True,
+        )
+        existing_headers.add(norm_hdr)
+        copied_headers.append(entry.header)
+
+    if copied_headers:
+        logger.info(
+            "Pautas cruzadas copiadas de %s/%s -> %s/%s: %s",
+            prev_year_str,
+            prev_month_str,
+            year_str,
+            month_str,
+            copied_headers,
+        )
+    return copied_headers
+
+
 def _utf16_len(text: str) -> int:
     """Return length in UTF-16 code units as required by Google Docs API ranges."""
     return len(text.encode("utf-16-le")) // 2

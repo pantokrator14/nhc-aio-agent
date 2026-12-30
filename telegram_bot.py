@@ -2789,6 +2789,44 @@ class NelHealthCoachBot(BillingBotMixin):
             except Exception as snap_exc:
                 logger.debug("No se pudo actualizar snapshot tras escribir Pautas: %s", snap_exc)
 
+            # If scheduled for a future month whose folder/doc already exists, mirror entry there too.
+            try:
+                now_ref = self._get_reference_now()
+                if (scheduled_dt.year, scheduled_dt.month) > (now_ref.year, now_ref.month):
+                    future_res = ensure_current_month_folder(
+                        root_folder_id=self.settings.drive_root_folder_id,
+                        year_str=f"{scheduled_dt.year:04d}",
+                        month_str=f"{scheduled_dt.month:02d}",
+                        credentials_path=creds,
+                        create_if_missing=False,
+                    )
+                    if future_res.folder_id and future_res.folder_id != month_folder_id:
+                        future_doc_meta = get_monthly_doc_metadata(
+                            future_res.folder_id,
+                            credentials_path=creds,
+                        )
+                        if future_doc_meta:
+                            try:
+                                future_guidelines = get_guidelines_text(
+                                    str(future_doc_meta["id"]),
+                                    credentials_path=creds,
+                                )
+                            except DriveServiceError:
+                                future_guidelines = ""
+                            existing_future = {
+                                _normalize_match_text(_strip_published_marker(e.header))
+                                for e in parse_guidelines_entries(future_guidelines, default_tz=now_ref.tzinfo)
+                            }
+                            if _normalize_match_text(_strip_published_marker(doc_header)) not in existing_future:
+                                append_entry_to_monthly_doc(
+                                    doc_id=str(future_doc_meta["id"]),
+                                    entry_lines=entry_lines,
+                                    credentials_path=creds,
+                                    sort_chronologically=True,
+                                )
+            except Exception as mirror_exc:
+                logger.debug("No se pudo reflejar pauta futura en el doc del próximo mes: %s", mirror_exc)
+
         if uploaded_to_drive:
             final_name = new_filename
         elif session.is_existing_guideline or not file_id or new_filename == old_name:
