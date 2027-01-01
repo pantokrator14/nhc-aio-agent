@@ -1262,6 +1262,196 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
         edited_snap["caption"] = "Texto realmente distinto."
         self.assertEqual(drive_service.diff_guideline_snapshots(old_snap, edited_snap), ["Caption"])
 
+    def test_parse_guidelines_entries_compacts_blank_lines_and_strips_trailing_footer(self) -> None:
+        bloat_32 = "\n" * 33
+        bloat_huge = "\n" * 200
+        doc_text = (
+            "=== PAUTAS DEL MES 12/2026 ===\n\n"
+            "22. CERTIFICACIO\u0301N - REEL\n"
+            "Fecha: Viernes 01/01/2027\n"
+            "Horario: 19:00 hrs\n"
+            "Pauta en Meta Ads: Orgánico.\n"
+            "Título / Gancho: Gancho\n"
+            "Caption:\n"
+            f"Párrafo uno.{bloat_32}Párrafo dos.\n"
+            "Hashtags: #NelHealthCoach #Salud\n"
+            f"{bloat_huge}"
+            "Si sientes cansancio o quieres ordenar tu nutrición, agenda aquí:\n"
+            "https://nelhealthcoach.com\n"
+            f"{bloat_huge}"
+            "Recuerda, tu comida, tu mejor medicina.\n"
+        )
+        entries = drive_service.parse_guidelines_entries(doc_text)
+        self.assertEqual(len(entries), 1)
+        raw_lines = entries[0].raw_block.splitlines()
+        self.assertNotIn("https://nelhealthcoach.com", entries[0].raw_block)
+        self.assertNotIn("Si sientes cansancio", entries[0].raw_block)
+        # No two consecutive blank lines allowed
+        for idx in range(len(raw_lines) - 1):
+            self.assertFalse(raw_lines[idx] == "" and raw_lines[idx + 1] == "")
+        self.assertEqual(raw_lines[-1], "Hashtags: #NelHealthCoach #Salud")
+
+    def test_resequence_heals_bloated_blank_lines_even_when_headers_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sa_path = _write_sa_json(Path(tmpdir))
+            state_path = Path(tmpdir) / "state.json"
+            bloated_doc = (
+                "=== PAUTAS DEL MES ===\n"
+                "01. CERTIFICACION\n"
+                "Fecha: Viernes 01/01/2027\n"
+                "Horario: 19:00 hrs\n"
+                "Pauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Gancho\n"
+                "Caption:\n"
+                "Párrafo uno." + ("\n" * 10) + "Párrafo dos.\n"
+                "Hashtags: #a #b #c #d #e\n"
+            )
+            month_files = [{"id": "f_cert", "name": "01. CERTIFICACION.mp4", "mimeType": "video/mp4"}]
+            mock_docs = MagicMock()
+            mock_docs.documents().get().execute.return_value = {
+                "body": {
+                    "content": [
+                        {"startIndex": 1, "endIndex": 25, "paragraph": {"elements": [{"textRun": {"content": "=== PAUTAS DEL MES ===\n"}}]}},
+                        {"startIndex": 25, "endIndex": 44, "paragraph": {"elements": [{"textRun": {"content": "01. CERTIFICACION\n"}}]}},
+                        {"startIndex": 44, "endIndex": 70, "paragraph": {"elements": [{"textRun": {"content": "Fecha: Viernes 01/01/2027\n"}}]}},
+                    ]
+                }
+            }
+            with patch.object(drive_service, "get_monthly_doc_metadata", return_value={"id": "doc_pautas"}), patch.object(
+                drive_service, "get_guidelines_text", return_value=bloated_doc
+            ), patch.object(drive_service, "list_month_media_files", return_value=month_files), patch.object(
+                drive_service, "_get_docs_client", return_value=mock_docs
+            ):
+                out = drive_service.resequence_month_guidelines_and_drive(
+                    "m01", credentials_path=sa_path, state_path=state_path
+                )
+            self.assertTrue(out["doc_updated"])
+            reqs = mock_docs.documents().batchUpdate.call_args.kwargs["body"]["requests"]
+            inserted_text = next(r["insertText"]["text"] for r in reqs if "insertText" in r)
+            self.assertNotIn("\n\n\n", inserted_text)
+
+    def test_rollover_protects_ig_matched_and_duplicate_siblings_and_self_heals_app_props(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sa_path = _write_sa_json(tmp)
+            state_path = tmp / "state.json"
+
+            # Simulate 2026/12 -> 2027/01 with:
+            # - 11. RESPUESTA DOMINADAS - REEL.mp4: no appProps, matched via IG caption
+            # - 16. MENSAJE NAVIDAD - Post.mp4: no appProps, matched via [PUBLICADO] in Pautas
+            # - MENSAJE NAVIDAD.mp4: unnumbered duplicate of 16., no appProps
+            # - 23. FELIZ AÑO NUEVO - POST.mp4: has appProps=published
+            # - 21. FELIZ AÑO NUEVO - REEL.mp4: NFD accent sibling of 23., no appProps
+            # - 05. DOMINADAS conteo reel.mp4: distinct title from 11., no appProps (should move!)
+            # - 22. CERTIFICACIÓN - REEL.mp4: genuinely unpublished, scheduled for 2027/01 (should move!)
+            children = [
+                {"id": "f11", "name": "11. RESPUESTA DOMINADAS - REEL.mp4", "mimeType": "video/mp4"},
+                {"id": "f16", "name": "16. MENSAJE NAVIDAD - Post.mp4", "mimeType": "video/mp4"},
+                {"id": "fdup", "name": "MENSAJE NAVIDAD.mp4", "mimeType": "video/mp4"},
+                {"id": "f23", "name": "23. FELIZ AN\u0303O NUEVO - POST.mp4", "mimeType": "video/mp4", "appProperties": {"status": "published"}},
+                {"id": "f21", "name": "21. FELIZ AN\u0303O NUEVO - REEL.mp4", "mimeType": "video/mp4"},
+                {"id": "f05", "name": "05. DOMINADAS conteo reel.mp4", "mimeType": "video/mp4"},
+                {"id": "f22", "name": "22. CERTIFICACIO\u0301N - REEL.mp4", "mimeType": "video/mp4"},
+            ]
+            prev_doc = (
+                "=== PAUTAS DEL MES ===\n"
+                "11. RESPUESTA DOMINADAS - REEL\n"
+                "Fecha: Viernes 18/12/2026\n"
+                "Horario: 19:00 hrs\n"
+                "Caption:\n"
+                "¿Por qué elegir dominadas después de los 50 o 60 años? Por tres razones simples: tiempo, eficiencia y complejidad.\n"
+                "Hashtags: #NelHealthCoach #Fuerza\n\n"
+                "16. MENSAJE NAVIDAD - Post [PUBLICADO]\n"
+                "Fecha: Jueves 24/12/2026\n"
+                "Horario: 10:00 hrs\n"
+                "Caption:\n"
+                "Regalo de Navidad para toda la familia.\n"
+                "Hashtags: #NelHealthCoach #Navidad\n\n"
+                "22. CERTIFICACIO\u0301N - REEL\n"
+                "Fecha: Viernes 01/01/2027\n"
+                "Horario: 19:00 hrs\n"
+                "Caption:\n"
+                "Pagué dos certificaciones de nutrición para volver a lo básico.\n"
+                "Hashtags: #NelHealthCoach #Nutricion\n"
+            )
+            ig_media = [
+                {
+                    "id": "ig_dom",
+                    "caption": "¿Por qué elegir dominadas después de los 50 o 60 años? Por tres razones simples: tiempo, eficiencia y complejidad. #NelHealthCoach",
+                }
+            ]
+            mock_drive = MagicMock()
+            mock_drive.files().list().execute.side_effect = [
+                {"files": [{"id": "y2026", "name": "2026"}]},
+                {"files": [{"id": "prev_12", "name": "12"}]},
+                {"files": children},
+            ]
+            mock_drive.files().update().execute.return_value = {"id": "moved", "parents": ["new_01"]}
+
+            with patch.object(drive_service, "_get_drive_client", return_value=mock_drive), patch.object(
+                drive_service, "get_monthly_guidelines", return_value=prev_doc
+            ), patch.object(drive_service, "mark_drive_file_published") as mock_heal:
+                res = drive_service.move_unpublished_media_from_previous_month(
+                    root_folder_id="root_1",
+                    new_month_folder_id="new_01",
+                    year_str="2027",
+                    month_str="01",
+                    state_path=state_path,
+                    credentials_path=sa_path,
+                    recent_ig_media=ig_media,
+                )
+
+            self.assertEqual(res.warning, "")
+            self.assertEqual(
+                res.moved_names,
+                ["05. DOMINADAS conteo reel.mp4", "22. CERTIFICACIO\u0301N - REEL.mp4"],
+            )
+            self.assertEqual(res.skipped_published_count, 5)
+            healed_ids = {c.args[0] for c in mock_heal.call_args_list}
+            self.assertEqual(healed_ids, {"f11", "f16", "fdup", "f21"})
+
+    def test_rollover_reports_warning_when_prev_pautas_fails_and_still_uses_siblings_and_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sa_path = _write_sa_json(tmp)
+            state_path = tmp / "state.json"
+            drive_service.mark_guideline_header_published(
+                "16. MENSAJE NAVIDAD - Post", "prev_12", "f16", state_path
+            )
+            children = [
+                {"id": "f16", "name": "16. MENSAJE NAVIDAD - Post.mp4", "mimeType": "video/mp4"},
+                {"id": "fdup", "name": "MENSAJE NAVIDAD.mp4", "mimeType": "video/mp4"},
+                {"id": "f23", "name": "23. FELIZ AÑO NUEVO - POST.mp4", "mimeType": "video/mp4", "appProperties": {"status": "published"}},
+                {"id": "f21", "name": "21. FELIZ AÑO NUEVO - REEL.mp4", "mimeType": "video/mp4"},
+                {"id": "f22", "name": "22. CERTIFICACIÓN - REEL.mp4", "mimeType": "video/mp4"},
+            ]
+            mock_drive = MagicMock()
+            mock_drive.files().list().execute.side_effect = [
+                {"files": [{"id": "y2026", "name": "2026"}]},
+                {"files": [{"id": "prev_12", "name": "12"}]},
+                {"files": children},
+            ]
+            mock_drive.files().update().execute.return_value = {"id": "moved", "parents": ["new_01"]}
+
+            with patch.object(drive_service, "_get_drive_client", return_value=mock_drive), patch.object(
+                drive_service, "get_monthly_guidelines", side_effect=TimeoutError("export timed out")
+            ), patch.object(drive_service, "mark_drive_file_published") as mock_heal:
+                res = drive_service.move_unpublished_media_from_previous_month(
+                    root_folder_id="root_1",
+                    new_month_folder_id="new_01",
+                    year_str="2027",
+                    month_str="01",
+                    state_path=state_path,
+                    credentials_path=sa_path,
+                )
+
+            self.assertIn("2026/12", res.warning)
+            self.assertIn("export timed out", res.warning)
+            self.assertEqual(res.moved_names, ["22. CERTIFICACIÓN - REEL.mp4"])
+            self.assertEqual(res.skipped_published_count, 4)
+            healed_ids = {c.args[0] for c in mock_heal.call_args_list}
+            self.assertEqual(healed_ids, {"f16", "fdup", "f21"})
+
 
 if __name__ == "__main__":
     unittest.main()

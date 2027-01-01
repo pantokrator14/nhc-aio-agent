@@ -35,6 +35,7 @@ from gemini_agent import (
     generate_monthly_template_from_previous,
 )
 from instagram_webhook import create_webhook_app
+from meta_publisher import fetch_recent_instagram_media
 from telegram_bot import NelHealthCoachBot, register_handlers
 
 logger = logging.getLogger(__name__)
@@ -182,6 +183,22 @@ async def run_monthly_drive_review(
         rollover_summary = ""
         if resolution.created or created_doc_id:
             try:
+                recent_ig_media: list[dict[str, object]] = []
+                if settings.ig_user_id and settings.meta_access_token:
+                    try:
+                        recent_ig_media = await fetch_recent_instagram_media(
+                            settings.ig_user_id,
+                            settings.meta_access_token,
+                            limit=50,
+                        )
+                    except Exception as ig_exc:
+                        logger.warning(
+                            "No se pudo consultar publicaciones recientes de Instagram antes del rollover %s/%s: %s",
+                            year_str,
+                            month_str,
+                            ig_exc,
+                        )
+
                 rollover = await asyncio.to_thread(
                     move_unpublished_media_from_previous_month,
                     root_folder_id=settings.drive_root_folder_id,
@@ -191,6 +208,7 @@ async def run_monthly_drive_review(
                     state_path=settings.state_file_path,
                     credentials_path=settings.google_application_credentials,
                     target_publications_folder_id=month_dirs.get("publicaciones"),
+                    recent_ig_media=recent_ig_media,
                 )
                 if rollover.moved_names:
                     preview = ", ".join(html.escape(n) for n in rollover.moved_names[:10])
@@ -202,6 +220,10 @@ async def run_monthly_drive_review(
                     rollover_summary = (
                         f"\n\n📦 <b>Contenido no publicado trasladado desde {html.escape(rollover.previous_period)}:</b> "
                         f"<b>{len(rollover.moved_names)}</b> elemento(s) ({preview}{extra})."
+                    )
+                if rollover.warning:
+                    rollover_summary += (
+                        f"\n⚠️ <i>{html.escape(rollover.warning)}</i>"
                     )
             except Exception as rollover_exc:
                 logger.warning(

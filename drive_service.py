@@ -2200,6 +2200,31 @@ class RolloverResult:
     moved_names: list[str]
     scheduled_names: list[str]
     skipped_published_count: int
+    warning: str = ""
+
+
+_MEDIA_FORMAT_SUFFIX_RE = re.compile(
+    r"(?:\s*[-–—]\s*|\s+)(?:reel|reels|post|posts|historia|historias|story|stories|carrusel|video|videos)(?:\s+\d{3,4}x\d{3,4})?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_media_identity_key(name: str) -> str:
+    """Build a strict identity key stripping extension, numbering, `[PUBLICADO]`, and trailing format tags."""
+    cleaned = _strip_published_marker(name)
+    suffix = Path(cleaned).suffix.lower()
+    if suffix in SUPPORTED_EXTENSIONS:
+        cleaned = cleaned[: -len(suffix)]
+    cleaned = re.sub(r"^\s*\d{1,3}\s*[\.\-\)]\s*", "", cleaned).strip()
+    cleaned = re.sub(r"^\s*\[sin\s+archivo\]\s*", "", cleaned, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"\s+\d{3,4}x\d{3,4}\s*$", "", cleaned).strip()
+    prev = None
+    while prev != cleaned:
+        prev = cleaned
+        cleaned = _MEDIA_FORMAT_SUFFIX_RE.sub("", cleaned).strip()
+    norm = _normalize_match_text(cleaned)
+    norm = re.sub(r"[^a-z0-9]+", " ", norm).strip()
+    return norm if len(norm) >= 4 else ""
 
 
 def move_unpublished_media_from_previous_month(
@@ -2212,6 +2237,7 @@ def move_unpublished_media_from_previous_month(
     credentials_path: Path | str | None = None,
     lookback_months: int = 12,
     target_publications_folder_id: str | None = None,
+    recent_ig_media: list[dict[str, Any]] | None = None,
 ) -> RolloverResult:
     """Move unpublished media files and `(CARRUSEL)` folders from the previous month to `new_month_folder_id` (or its `Publicaciones/` folder)."""
     period_key = f"{year_str.strip()}/{month_str.strip().zfill(2)}"
@@ -2277,8 +2303,42 @@ def move_unpublished_media_from_previous_month(
         _normalize_match_text(_strip_published_marker(k))
         for k in (state.get("published_guideline_headers") or {})
     }
+    published_title_keys: set[str] = {
+        key
+        for key in (
+            _normalize_media_identity_key(str(k))
+            for k in (state.get("published_guideline_headers") or {})
+        )
+        if key
+    }
 
-    # Cross-check previous month's Pautas doc for `[PUBLICADO]` entries linked to files
+    # Seed published IDs and identity keys from Drive metadata / state even if Pautas Doc is unavailable
+    for item in children:
+        fid = str(item.get("id", "")).strip()
+        name = str(item.get("name", "")).strip()
+        if not fid:
+            continue
+        rec = recorded_files.get(fid, {}) if isinstance(recorded_files.get(fid), dict) else {}
+        local_status = str(rec.get("status", "")).upper()
+        drive_app_status = str((item.get("appProperties") or {}).get("status", "")).lower()
+        matched_hdr = _normalize_match_text(_strip_published_marker(str(rec.get("matched_entry", ""))))
+        doc_hdr = _normalize_match_text(_strip_published_marker(str(rec.get("doc_header", ""))))
+        if (
+            local_status == "PUBLISHED"
+            or drive_app_status == "published"
+            or bool(_PUBLISHED_HEADER_TAG_RE.search(name))
+            or fid in published_file_ids
+            or (matched_hdr and matched_hdr in published_headers_clean)
+            or (doc_hdr and doc_hdr in published_headers_clean)
+        ):
+            published_file_ids.add(fid)
+            id_key = _normalize_media_identity_key(name)
+            if id_key:
+                published_title_keys.add(id_key)
+
+    # Cross-check previous month's Pautas doc for `[PUBLICADO]`, history, and live Instagram posts
+    rollover_warning = ""
+    ig_posts = recent_ig_media or []
     try:
         prev_guidelines_text = get_monthly_guidelines(
             prev_month_folder_id,
@@ -2286,12 +2346,30 @@ def move_unpublished_media_from_previous_month(
         )
         for entry in parse_guidelines_entries(prev_guidelines_text):
             norm_h = _normalize_match_text(_strip_published_marker(entry.header))
-            if entry.is_marked_published or norm_h in published_headers_clean:
+            if (
+                entry.is_marked_published
+                or norm_h in published_headers_clean
+                or _entry_matches_ig_post(entry, ig_posts)
+            ):
                 matched = _match_entry_to_drive_file(entry, children, recorded_files)
                 if matched and matched.get("id"):
                     published_file_ids.add(str(matched["id"]))
-    except Exception:
-        pass
+                    matched_key = _normalize_media_identity_key(str(matched.get("name", "")))
+                    if matched_key:
+                        published_title_keys.add(matched_key)
+                entry_key = _normalize_media_identity_key(entry.header)
+                if entry_key:
+                    published_title_keys.add(entry_key)
+    except Exception as guide_exc:
+        rollover_warning = (
+            f"No se pudo leer el documento 'Pautas' de {prev_period} para validar [PUBLICADO]: {guide_exc}"
+        )
+        logger.warning(
+            "Cierre de mes (%s -> %s): %s",
+            prev_period,
+            period_key,
+            rollover_warning,
+        )
 
     moved_names: list[str] = []
     scheduled_names: list[str] = []
@@ -2312,14 +2390,29 @@ def move_unpublished_media_from_previous_month(
         rec = recorded_files.get(fid, {}) if isinstance(recorded_files.get(fid), dict) else {}
         local_status = str(rec.get("status", "")).upper()
         drive_app_status = str((item.get("appProperties") or {}).get("status", "")).lower()
+        media_key = _normalize_media_identity_key(name)
+        matched_sibling_published = bool(
+            local_status != "APPROVED" and media_key and media_key in published_title_keys
+        )
         is_published_or_discarded = (
             local_status in {"PUBLISHED", "DISCARDED"}
             or drive_app_status == "published"
             or bool(_PUBLISHED_HEADER_TAG_RE.search(name))
             or fid in published_file_ids
+            or matched_sibling_published
         )
         if is_published_or_discarded:
             skipped_published_count += 1
+            if local_status != "DISCARDED" and drive_app_status != "published":
+                try:
+                    mark_drive_file_published(fid, credentials_path=credentials_path)
+                except Exception as mark_exc:
+                    logger.debug(
+                        "No se pudo completar appProperties.status='published' en %s (%s): %s",
+                        name,
+                        fid,
+                        mark_exc,
+                    )
             continue
 
         _execute_with_retry(
@@ -2351,6 +2444,7 @@ def move_unpublished_media_from_previous_month(
             "moved_names": moved_names,
             "scheduled_names": scheduled_names,
             "skipped_published_count": skipped_published_count,
+            "warning": rollover_warning,
             "at": datetime.now(timezone.utc).isoformat(),
         }
         _save_state_unlocked(fresh_state, path)
@@ -2367,6 +2461,7 @@ def move_unpublished_media_from_previous_month(
         moved_names=moved_names,
         scheduled_names=scheduled_names,
         skipped_published_count=skipped_published_count,
+        warning=rollover_warning,
     )
 
 
@@ -2442,7 +2537,7 @@ def carryover_scheduled_entries_to_new_month_doc(
         norm_hdr = _normalize_match_text(_strip_published_marker(entry.header))
         if norm_hdr in existing_headers:
             continue
-        entry_lines = [ln for ln in entry.raw_block.splitlines()]
+        entry_lines = _compact_blank_lines(entry.raw_block.splitlines())
         if not entry_lines:
             continue
         append_entry_to_monthly_doc(
@@ -2931,6 +3026,7 @@ def append_entry_to_monthly_doc(
     sort_chronologically: bool = True,
 ) -> str:
     """Insert an approved post entry in chronological `(Fecha, Horario)` order inside `Pautas`."""
+    entry_lines = _compact_blank_lines(entry_lines)
     resolved_prefixes = bold_prefixes if bold_prefixes is not None else _ENTRY_BOLD_PREFIXES
     new_dt = _parse_entry_lines_dt(entry_lines) if sort_chronologically else None
 
@@ -3208,6 +3304,21 @@ def _strip_published_marker(text: str) -> str:
     return _PUBLISHED_HEADER_TAG_RE.sub(" ", text).strip()
 
 
+def _compact_blank_lines(lines: list[str]) -> list[str]:
+    """Collapse consecutive empty lines to at most one and trim outer blanks (prevents Docs export doubling)."""
+    compacted: list[str] = []
+    for raw in lines:
+        line = raw.rstrip("\r\n").rstrip()
+        if not line.strip():
+            if compacted and compacted[-1] != "":
+                compacted.append("")
+            continue
+        compacted.append(line)
+    while compacted and compacted[-1] == "":
+        compacted.pop()
+    return compacted
+
+
 def _match_entry_header(line: str) -> tuple[Literal["MAIN", "PRO_TIP"], str] | None:
     stripped = line.strip()
     if not stripped:
@@ -3345,6 +3456,8 @@ def parse_guidelines_entries(
     current_title = ""
     current_lines: list[str] = []
     in_multiline_body = False
+    seen_post_hashtags = False
+    entry_closed = False
 
     for idx in range(start_idx, len(lines)):
         line = lines[idx]
@@ -3363,13 +3476,25 @@ def parse_guidelines_entries(
             current_header = line.strip()
             current_lines = [line.rstrip()]
             in_multiline_body = False
+            seen_post_hashtags = False
+            entry_closed = False
         elif current_header:
-            current_lines.append(line.rstrip())
+            if entry_closed:
+                continue
             norm_line = _normalize_match_text(line.strip())
             if any(norm_line.startswith(p) for p in _MULTILINE_START_PREFIXES_NORM):
                 in_multiline_body = True
+                current_lines.append(line.rstrip())
             elif any(norm_line.startswith(p) for p in _SINGLELINE_FIELD_PREFIXES_NORM):
                 in_multiline_body = False
+                if norm_line.startswith("hashtags:"):
+                    seen_post_hashtags = True
+                current_lines.append(line.rstrip())
+            elif seen_post_hashtags and not in_multiline_body and line.strip():
+                # Trailing doc footer (contact blurb / URL) after Hashtags must not pollute raw_block.
+                entry_closed = True
+            else:
+                current_lines.append(line.rstrip())
 
     if current_header:
         blocks.append((current_header, current_cat, current_title, current_lines))
@@ -3452,7 +3577,7 @@ def parse_guidelines_entries(
                 has_keyword_cta=has_cta,
                 keyword=keyword,
                 target_link=target_link,
-                raw_block="\n".join(block_lines).strip(),
+                raw_block="\n".join(_compact_blank_lines(block_lines)),
                 dm_message="\n".join(dm_message_lines).strip(),
                 public_reply_text=public_reply_text,
                 is_marked_published=bool(_PUBLISHED_HEADER_TAG_RE.search(header)),
@@ -3799,6 +3924,7 @@ def update_entry_in_monthly_doc(
     sort_chronologically: bool = True,
 ) -> str:
     """Replace an existing entry in `Pautas` and reposition it chronologically by `(Fecha, Horario)`."""
+    new_entry_lines = _compact_blank_lines(new_entry_lines)
     norm_target = _normalize_match_text(target_header)
     new_dt = _parse_entry_lines_dt(new_entry_lines) if sort_chronologically else None
 
@@ -4299,7 +4425,10 @@ def resequence_month_guidelines_and_drive(
     used_file_ids: set[str] = set()
     plan: list[dict[str, Any]] = []
     header_map: dict[str, str] = {}
-    doc_changed = [idx for idx, _ in sorted_entries] != [idx for idx, _ in indexed_entries]
+    doc_changed = (
+        [idx for idx, _ in sorted_entries] != [idx for idx, _ in indexed_entries]
+        or bool(re.search(r"(?:\r?\n[ \t]*){5,}\r?\n", guidelines_text))
+    )
 
     seq_num = 0
     for _, entry in sorted_entries:
@@ -4337,7 +4466,7 @@ def resequence_month_guidelines_and_drive(
         new_clean = _strip_published_marker(new_header)
         header_map[old_clean] = new_clean
 
-        raw_lines = entry.raw_block.splitlines()
+        raw_lines = _compact_blank_lines(entry.raw_block.splitlines())
         new_lines = [new_header, *raw_lines[1:]] if raw_lines else [new_header]
         plan.append(
             {
