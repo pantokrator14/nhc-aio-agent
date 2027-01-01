@@ -3083,5 +3083,135 @@ class TestTelegramChatCleanup(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Pasos para renovar", oauth_msg)
 
 
+class TestRolloverConfirmationFlow(unittest.IsolatedAsyncioTestCase):
+    async def test_toggle_and_apply_rollover_callbacks_unschedule_marked_published(self) -> None:
+        import json
+        from drive_service import load_state
+        from gemini_agent import PostProposal
+        from telegram_bot import ProposalSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            state_path = bot_ctrl.settings.state_file_path
+            st = load_state(state_path)
+            st["pending_rollover"]["2027/02"] = {
+                "period_key": "2027/02",
+                "from_period": "2027/01",
+                "prev_month_folder_id": "m_01",
+                "source_parent_id": "pub_01",
+                "new_month_folder_id": "m_02",
+                "destination_parent_id": "pub_02",
+                "skipped_published_count": 3,
+                "warning": "",
+                "extra_summary": "",
+                "items": [
+                    {
+                        "index": 0,
+                        "file_id": "f_already",
+                        "name": "11. YA PUBLICADO.mp4",
+                        "local_status": "APPROVED",
+                        "is_carousel": False,
+                        "matched_header": "11. YA PUBLICADO",
+                        "decision": "move",
+                    },
+                    {
+                        "index": 1,
+                        "file_id": "f_next",
+                        "name": "12. PENDIENTE.mp4",
+                        "local_status": "PENDING_APPROVAL",
+                        "is_carousel": False,
+                        "matched_header": "",
+                        "decision": "move",
+                    },
+                ],
+            }
+            state_path.write_text(json.dumps(st), encoding="utf-8")
+
+            # Seed an active scheduled session for f_already so marking published cancels it
+            sess = ProposalSession(
+                proposal_id="sched_old",
+                month_folder_id="m_01",
+                file_metadata={"id": "f_already", "name": "11. YA PUBLICADO.mp4", "mimeType": "video/mp4"},
+                guidelines_text="",
+                proposal=PostProposal(
+                    content_summary="Old summary",
+                    has_presenter_on_camera=True,
+                    short_title="YA PUBLICADO",
+                    media_type="REELS",
+                    schedule_reasoning="Test",
+                    post_category="MAIN",
+                    hook_title="Old",
+                    caption="Old",
+                    hashtags="#a",
+                    scheduled_time="2027-02-02T19:00:00-04:00",
+                    promote_in_ads=False,
+                    ads_daily_budget_usd=0.0,
+                    ads_duration_days=0,
+                    ads_recommendation="No",
+                    has_keyword_cta=False,
+                    keyword="",
+                    target_link="",
+                    dm_message="",
+                    public_reply_text="",
+                ),
+                status="scheduled",
+            )
+            bot_ctrl.pending_proposals["sched_old"] = sess
+            bot_ctrl._unschedule_session = AsyncMock()
+
+            # 1) Toggle item 0 -> published
+            q_toggle = MagicMock()
+            q_toggle.data = "rlt:202702:0"
+            q_toggle.answer = AsyncMock()
+            q_toggle.edit_message_text = AsyncMock()
+            upd_toggle = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio"),
+                callback_query=q_toggle,
+            )
+            await bot_ctrl.handle_callback(upd_toggle, SimpleNamespace())
+            toggled_text = q_toggle.edit_message_text.call_args.kwargs["text"]
+            self.assertIn("☑️ Ya publicado — <code>11. YA PUBLICADO.mp4</code>", toggled_text)
+            self.assertIn("📦 Mover — <code>12. PENDIENTE.mp4</code>", toggled_text)
+
+            # 2) Apply decisions -> marks f_already published, moves f_next, unschedules sched_old
+            q_apply = MagicMock()
+            q_apply.data = "rla:202702"
+            q_apply.answer = AsyncMock()
+            q_apply.edit_message_text = AsyncMock()
+            q_apply.edit_message_reply_markup = AsyncMock()
+            upd_apply = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio"),
+                callback_query=q_apply,
+            )
+            mock_apply_res = {
+                "period_key": "2027/02",
+                "from_period": "2027/01",
+                "new_month_folder_id": "m_02",
+                "destination_parent_id": "pub_02",
+                "moved_names": ["12. PENDIENTE.mp4"],
+                "scheduled_names": [],
+                "marked_published_names": ["11. YA PUBLICADO.mp4"],
+                "marked_published_file_ids": ["f_already"],
+                "errors": [],
+            }
+            with patch("telegram_bot.apply_pending_rollover", return_value=mock_apply_res) as mock_apply:
+                await bot_ctrl.handle_callback(upd_apply, SimpleNamespace())
+
+            mock_apply.assert_called_once()
+            bot_ctrl._unschedule_session.assert_awaited_once()
+            final_text = q_apply.edit_message_text.call_args.kwargs["text"]
+            self.assertIn("Cierre de mes aplicado", final_text)
+            self.assertIn("12. PENDIENTE.mp4", final_text)
+            self.assertIn("11. YA PUBLICADO.mp4", final_text)
+
+            # 3) Second tap -> popup alert "ya fue procesado"
+            with patch("telegram_bot.apply_pending_rollover", return_value=None):
+                await bot_ctrl.handle_callback(upd_apply, SimpleNamespace())
+            self.assertIn("ya fue procesado", q_apply.answer.call_args.kwargs["text"])
+            self.assertTrue(q_apply.answer.call_args.kwargs["show_alert"])
+
+
 if __name__ == "__main__":
     unittest.main()

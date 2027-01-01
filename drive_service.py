@@ -429,6 +429,7 @@ def _empty_state() -> dict[str, Any]:
         "dm_learning_memory": {"examples": []},
         "resource_files": {},
         "rollover_months": {},
+        "pending_rollover": {},
         "guideline_snapshots": {},
         "manual_guideline_changes": [],
         "tiktok_weekly_snapshots": {},
@@ -486,6 +487,11 @@ def _normalize_state_shape(data: Any) -> dict[str, Any]:
         "rollover_months": (
             data["rollover_months"]
             if isinstance(data.get("rollover_months"), dict)
+            else {}
+        ),
+        "pending_rollover": (
+            data["pending_rollover"]
+            if isinstance(data.get("pending_rollover"), dict)
             else {}
         ),
         "guideline_snapshots": (
@@ -2227,7 +2233,29 @@ def _normalize_media_identity_key(name: str) -> str:
     return norm if len(norm) >= 4 else ""
 
 
-def move_unpublished_media_from_previous_month(
+@dataclass(frozen=True, slots=True)
+class RolloverPlan:
+    """Preview of unpublished media pending admin confirmation before moving to the new month."""
+
+    period_key: str
+    previous_period: str
+    prev_month_folder_id: str
+    source_parent_id: str
+    new_month_folder_id: str
+    destination_parent_id: str
+    candidates: list[dict[str, Any]]
+    skipped_published_count: int
+    warning: str = ""
+
+
+def _normalize_rollover_period_key(period_key: str) -> str:
+    raw = period_key.strip()
+    if re.fullmatch(r"\d{6}", raw):
+        return f"{raw[:4]}/{raw[4:]}"
+    return raw
+
+
+def _inspect_rollover_candidates(
     *,
     root_folder_id: str,
     new_month_folder_id: str,
@@ -2238,15 +2266,19 @@ def move_unpublished_media_from_previous_month(
     lookback_months: int = 12,
     target_publications_folder_id: str | None = None,
     recent_ig_media: list[dict[str, Any]] | None = None,
-) -> RolloverResult:
-    """Move unpublished media files and `(CARRUSEL)` folders from the previous month to `new_month_folder_id` (or its `Publicaciones/` folder)."""
+) -> tuple[Resource | None, RolloverPlan]:
+    """Inspect the previous month folder using 5-layer published detection without moving files."""
     period_key = f"{year_str.strip()}/{month_str.strip().zfill(2)}"
     state = load_state(state_path)
     if period_key in state.get("rollover_months", {}):
-        return RolloverResult(
+        return None, RolloverPlan(
+            period_key=period_key,
             previous_period="",
-            moved_names=[],
-            scheduled_names=[],
+            prev_month_folder_id="",
+            source_parent_id="",
+            new_month_folder_id=new_month_folder_id,
+            destination_parent_id=target_publications_folder_id or new_month_folder_id,
+            candidates=[],
             skipped_published_count=0,
         )
 
@@ -2270,11 +2302,16 @@ def move_unpublished_media_from_previous_month(
             prev_period = f"{year:04d}/{month:02d}"
             break
 
+    destination_parent_id = target_publications_folder_id or new_month_folder_id
     if not prev_month_folder_id:
-        return RolloverResult(
+        return service, RolloverPlan(
+            period_key=period_key,
             previous_period="",
-            moved_names=[],
-            scheduled_names=[],
+            prev_month_folder_id="",
+            source_parent_id="",
+            new_month_folder_id=new_month_folder_id,
+            destination_parent_id=destination_parent_id,
+            candidates=[],
             skipped_published_count=0,
         )
 
@@ -2292,7 +2329,6 @@ def move_unpublished_media_from_previous_month(
     if prev_pub_folder is not None:
         source_parent_id = str(prev_pub_folder["id"])
         children = _list_folder_children_media(service, source_parent_id)
-    destination_parent_id = target_publications_folder_id or new_month_folder_id
     recorded_files: dict[str, Any] = state.get("files", {})
     published_file_ids: set[str] = {
         str(rec.get("file_id", "")).strip()
@@ -2339,12 +2375,14 @@ def move_unpublished_media_from_previous_month(
     # Cross-check previous month's Pautas doc for `[PUBLICADO]`, history, and live Instagram posts
     rollover_warning = ""
     ig_posts = recent_ig_media or []
+    prev_entries: list[GuidelineEntry] = []
     try:
         prev_guidelines_text = get_monthly_guidelines(
             prev_month_folder_id,
             credentials_path=credentials_path,
         )
-        for entry in parse_guidelines_entries(prev_guidelines_text):
+        prev_entries = parse_guidelines_entries(prev_guidelines_text)
+        for entry in prev_entries:
             norm_h = _normalize_match_text(_strip_published_marker(entry.header))
             if (
                 entry.is_marked_published
@@ -2371,9 +2409,7 @@ def move_unpublished_media_from_previous_month(
             rollover_warning,
         )
 
-    moved_names: list[str] = []
-    scheduled_names: list[str] = []
-    reset_file_ids: list[str] = []
+    candidates: list[dict[str, Any]] = []
     skipped_published_count = 0
 
     for item in children:
@@ -2415,19 +2451,351 @@ def move_unpublished_media_from_previous_month(
                     )
             continue
 
+        matched_header = _strip_published_marker(
+            str(rec.get("doc_header") or rec.get("matched_entry") or "")
+        )
+        if not matched_header and prev_entries:
+            for entry in prev_entries:
+                if _match_entry_to_drive_file(entry, [item], recorded_files) is not None:
+                    matched_header = _strip_published_marker(entry.header)
+                    break
+
+        candidates.append(
+            {
+                "index": len(candidates),
+                "file_id": fid,
+                "name": name or fid,
+                "local_status": local_status,
+                "is_carousel": is_carousel,
+                "matched_header": matched_header,
+                "decision": "move",
+            }
+        )
+
+    return service, RolloverPlan(
+        period_key=period_key,
+        previous_period=prev_period,
+        prev_month_folder_id=prev_month_folder_id,
+        source_parent_id=source_parent_id,
+        new_month_folder_id=new_month_folder_id,
+        destination_parent_id=destination_parent_id,
+        candidates=candidates,
+        skipped_published_count=skipped_published_count,
+        warning=rollover_warning,
+    )
+
+
+def plan_unpublished_media_rollover(
+    *,
+    root_folder_id: str,
+    new_month_folder_id: str,
+    year_str: str,
+    month_str: str,
+    state_path: Path | str | None = None,
+    credentials_path: Path | str | None = None,
+    lookback_months: int = 12,
+    target_publications_folder_id: str | None = None,
+    recent_ig_media: list[dict[str, Any]] | None = None,
+    extra_summary: str = "",
+) -> RolloverPlan:
+    """Build and persist a pending rollover plan for admin confirmation without moving files."""
+    _, plan = _inspect_rollover_candidates(
+        root_folder_id=root_folder_id,
+        new_month_folder_id=new_month_folder_id,
+        year_str=year_str,
+        month_str=month_str,
+        state_path=state_path,
+        credentials_path=credentials_path,
+        lookback_months=lookback_months,
+        target_publications_folder_id=target_publications_folder_id,
+        recent_ig_media=recent_ig_media,
+    )
+    if not plan.previous_period:
+        return plan
+
+    path = _get_state_path(state_path)
+    with _STATE_LOCK:
+        try:
+            fresh_state = _read_state_unlocked(path)
+        except DriveServiceError:
+            fresh_state = _empty_state()
+        if not plan.candidates:
+            fresh_state["pending_rollover"].pop(plan.period_key, None)
+            fresh_state["rollover_months"][plan.period_key] = {
+                "from_period": plan.previous_period,
+                "moved_names": [],
+                "scheduled_names": [],
+                "marked_published_names": [],
+                "skipped_published_count": plan.skipped_published_count,
+                "warning": plan.warning,
+                "at": datetime.now(timezone.utc).isoformat(),
+            }
+        else:
+            fresh_state["pending_rollover"][plan.period_key] = {
+                "period_key": plan.period_key,
+                "from_period": plan.previous_period,
+                "prev_month_folder_id": plan.prev_month_folder_id,
+                "source_parent_id": plan.source_parent_id,
+                "new_month_folder_id": plan.new_month_folder_id,
+                "destination_parent_id": plan.destination_parent_id,
+                "skipped_published_count": plan.skipped_published_count,
+                "warning": plan.warning,
+                "extra_summary": extra_summary,
+                "items": plan.candidates,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        _save_state_unlocked(fresh_state, path)
+    return plan
+
+
+def get_pending_rollover(
+    period_key: str,
+    state_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Return persisted pending rollover payload for `YYYY/MM` or `YYYYMM`, or None."""
+    norm_key = _normalize_rollover_period_key(period_key)
+    state = load_state(state_path)
+    payload = state.get("pending_rollover", {}).get(norm_key)
+    return dict(payload) if isinstance(payload, dict) else None
+
+
+def toggle_pending_rollover_item(
+    period_key: str,
+    item_index: int,
+    state_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Flip an item's rollover decision between `move` and `published` and return updated payload."""
+    norm_key = _normalize_rollover_period_key(period_key)
+    path = _get_state_path(state_path)
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            return None
+        payload = state.get("pending_rollover", {}).get(norm_key)
+        if not isinstance(payload, dict):
+            return None
+        items = payload.get("items")
+        if not isinstance(items, list) or not (0 <= item_index < len(items)):
+            return dict(payload)
+        item = items[item_index]
+        current = str(item.get("decision", "move")).lower()
+        item["decision"] = "published" if current != "published" else "move"
+        _save_state_unlocked(state, path)
+        return dict(payload)
+
+
+def apply_pending_rollover(
+    period_key: str,
+    *,
+    mark_all_published: bool = False,
+    credentials_path: Path | str | None = None,
+    state_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Atomically claim and execute a pending rollover confirmation.
+
+    Items marked `published` stay in the previous month and get marked published in Drive
+    (`appProperties.status='published'`), `state.json`, and (when linked) the previous `Pautas` doc.
+    Items marked `move` are transferred to the new month's `Publicaciones/` folder.
+    """
+    norm_key = _normalize_rollover_period_key(period_key)
+    path = _get_state_path(state_path)
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            return None
+        payload = state.get("pending_rollover", {}).pop(norm_key, None)
+        if not isinstance(payload, dict):
+            return None
+        _save_state_unlocked(state, path)
+
+    service = _get_drive_client(credentials_path)
+    prev_period = str(payload.get("from_period", ""))
+    prev_month_folder_id = str(payload.get("prev_month_folder_id", ""))
+    source_parent_id = str(payload.get("source_parent_id", ""))
+    new_month_folder_id = str(payload.get("new_month_folder_id", ""))
+    destination_parent_id = str(payload.get("destination_parent_id", ""))
+    items = payload.get("items") if isinstance(payload.get("items"), list) else []
+
+    moved_names: list[str] = []
+    scheduled_names: list[str] = []
+    marked_published_names: list[str] = []
+    marked_published_file_ids: list[str] = []
+    reset_file_ids: list[str] = []
+    errors: list[str] = []
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get("file_id", "")).strip()
+        name = str(item.get("name", fid)).strip()
+        local_status = str(item.get("local_status", "")).upper()
+        matched_header = str(item.get("matched_header", "")).strip()
+        decision = "published" if mark_all_published else str(item.get("decision", "move")).lower()
+        if not fid:
+            continue
+
+        if decision == "published":
+            try:
+                mark_drive_file_published(fid, credentials_path=credentials_path)
+            except Exception as exc:
+                errors.append(f"No se pudo etiquetar {name} en Drive: {exc}")
+                logger.warning("Rollover confirm: error marcando Drive published en %s (%s): %s", name, fid, exc)
+            mark_file_state(
+                fid,
+                "PUBLISHED",
+                {
+                    "name": name,
+                    "manually_published": True,
+                    "marked_via": "rollover_confirm",
+                    **({"doc_header": matched_header} if matched_header else {}),
+                },
+                state_path=path,
+            )
+            if matched_header:
+                mark_guideline_header_published(
+                    matched_header,
+                    prev_month_folder_id,
+                    fid,
+                    state_path=path,
+                )
+                if prev_month_folder_id:
+                    try:
+                        mark_entry_published_in_monthly_doc(
+                            prev_month_folder_id,
+                            matched_header,
+                            credentials_path=credentials_path,
+                        )
+                        mark_guideline_snapshot_published(
+                            prev_month_folder_id,
+                            matched_header,
+                            state_path=path,
+                        )
+                    except Exception as doc_exc:
+                        logger.warning(
+                            "Rollover confirm: no se pudo marcar [PUBLICADO] en Pautas (%s): %s",
+                            matched_header,
+                            doc_exc,
+                        )
+            marked_published_names.append(name)
+            marked_published_file_ids.append(fid)
+            continue
+
+        try:
+            _execute_with_retry(
+                service.files().update(
+                    fileId=fid,
+                    addParents=destination_parent_id,
+                    removeParents=source_parent_id,
+                    fields="id, parents",
+                    supportsAllDrives=True,
+                ),
+                f"apply_rollover_move({fid})",
+            )
+            moved_names.append(name)
+            if local_status == "APPROVED":
+                scheduled_names.append(name)
+            elif local_status in {"ALREADY_IN_GUIDELINES", "PENDING_APPROVAL"}:
+                reset_file_ids.append(fid)
+        except Exception as move_exc:
+            errors.append(f"No se pudo mover {name}: {move_exc}")
+            logger.warning("Rollover confirm: error moviendo %s (%s): %s", name, fid, move_exc)
+
+    with _STATE_LOCK:
+        try:
+            fresh_state = _read_state_unlocked(path)
+        except DriveServiceError:
+            fresh_state = _empty_state()
+        for r_fid in reset_file_ids:
+            fresh_state["files"].pop(r_fid, None)
+        fresh_state["rollover_months"][norm_key] = {
+            "from_period": prev_period,
+            "moved_names": moved_names,
+            "scheduled_names": scheduled_names,
+            "marked_published_names": marked_published_names,
+            "skipped_published_count": int(payload.get("skipped_published_count", 0)),
+            "warning": str(payload.get("warning", "")),
+            "errors": errors,
+            "confirmed": True,
+            "at": datetime.now(timezone.utc).isoformat(),
+        }
+        _save_state_unlocked(fresh_state, path)
+
+    logger.info(
+        "Cierre de mes confirmado (%s -> %s): %d movido(s), %d marcado(s) como publicado(s), %d error(es).",
+        prev_period,
+        norm_key,
+        len(moved_names),
+        len(marked_published_names),
+        len(errors),
+    )
+    return {
+        "period_key": norm_key,
+        "from_period": prev_period,
+        "new_month_folder_id": new_month_folder_id,
+        "destination_parent_id": destination_parent_id,
+        "moved_names": moved_names,
+        "scheduled_names": scheduled_names,
+        "marked_published_names": marked_published_names,
+        "marked_published_file_ids": marked_published_file_ids,
+        "errors": errors,
+    }
+
+
+def move_unpublished_media_from_previous_month(
+    *,
+    root_folder_id: str,
+    new_month_folder_id: str,
+    year_str: str,
+    month_str: str,
+    state_path: Path | str | None = None,
+    credentials_path: Path | str | None = None,
+    lookback_months: int = 12,
+    target_publications_folder_id: str | None = None,
+    recent_ig_media: list[dict[str, Any]] | None = None,
+) -> RolloverResult:
+    """Move unpublished media files and `(CARRUSEL)` folders from the previous month to `new_month_folder_id` (or its `Publicaciones/` folder)."""
+    service, plan = _inspect_rollover_candidates(
+        root_folder_id=root_folder_id,
+        new_month_folder_id=new_month_folder_id,
+        year_str=year_str,
+        month_str=month_str,
+        state_path=state_path,
+        credentials_path=credentials_path,
+        lookback_months=lookback_months,
+        target_publications_folder_id=target_publications_folder_id,
+        recent_ig_media=recent_ig_media,
+    )
+    if service is None or not plan.previous_period:
+        return RolloverResult(
+            previous_period="",
+            moved_names=[],
+            scheduled_names=[],
+            skipped_published_count=0,
+        )
+
+    moved_names: list[str] = []
+    scheduled_names: list[str] = []
+    reset_file_ids: list[str] = []
+
+    for cand in plan.candidates:
+        fid = str(cand["file_id"])
+        name = str(cand["name"])
+        local_status = str(cand["local_status"]).upper()
         _execute_with_retry(
             service.files().update(
                 fileId=fid,
-                addParents=destination_parent_id,
-                removeParents=source_parent_id,
+                addParents=plan.destination_parent_id,
+                removeParents=plan.source_parent_id,
                 fields="id, parents",
                 supportsAllDrives=True,
             ),
             f"move_unpublished_to_new_month({fid})",
         )
-        moved_names.append(name or fid)
+        moved_names.append(name)
         if local_status == "APPROVED":
-            scheduled_names.append(name or fid)
+            scheduled_names.append(name)
         elif local_status in {"ALREADY_IN_GUIDELINES", "PENDING_APPROVAL"}:
             reset_file_ids.append(fid)
 
@@ -2439,29 +2807,29 @@ def move_unpublished_media_from_previous_month(
             fresh_state = _empty_state()
         for r_fid in reset_file_ids:
             fresh_state["files"].pop(r_fid, None)
-        fresh_state["rollover_months"][period_key] = {
-            "from_period": prev_period,
+        fresh_state["rollover_months"][plan.period_key] = {
+            "from_period": plan.previous_period,
             "moved_names": moved_names,
             "scheduled_names": scheduled_names,
-            "skipped_published_count": skipped_published_count,
-            "warning": rollover_warning,
+            "skipped_published_count": plan.skipped_published_count,
+            "warning": plan.warning,
             "at": datetime.now(timezone.utc).isoformat(),
         }
         _save_state_unlocked(fresh_state, path)
 
     logger.info(
         "Cierre de mes (%s -> %s): %d archivo(s) no publicado(s) movido(s), %d publicado(s)/descartado(s) conservado(s).",
-        prev_period,
-        period_key,
+        plan.previous_period,
+        plan.period_key,
         len(moved_names),
-        skipped_published_count,
+        plan.skipped_published_count,
     )
     return RolloverResult(
-        previous_period=prev_period,
+        previous_period=plan.previous_period,
         moved_names=moved_names,
         scheduled_names=scheduled_names,
-        skipped_published_count=skipped_published_count,
-        warning=rollover_warning,
+        skipped_published_count=plan.skipped_published_count,
+        warning=plan.warning,
     )
 
 

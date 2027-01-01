@@ -1452,6 +1452,92 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
             healed_ids = {c.args[0] for c in mock_heal.call_args_list}
             self.assertEqual(healed_ids, {"f16", "fdup", "f21"})
 
+    def test_plan_toggle_and_apply_pending_rollover_marks_rejected_items_published(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sa_path = _write_sa_json(tmp)
+            state_path = tmp / "state.json"
+
+            drive_service.mark_file_state("f_pend", "ALREADY_IN_GUIDELINES", {"name": "05. DOMINADAS.mp4"}, state_path)
+            drive_service.mark_file_state("f_sched", "APPROVED", {"name": "08. FUTURO.mp4"}, state_path)
+
+            children = [
+                {"id": "f_pend", "name": "05. DOMINADAS.mp4", "mimeType": "video/mp4"},
+                {"id": "f_sched", "name": "08. FUTURO.mp4", "mimeType": "video/mp4"},
+            ]
+            prev_doc = (
+                "=== PAUTAS DEL MES ===\n"
+                "05. DOMINADAS\n"
+                "Fecha: Viernes 15/01/2027\n"
+                "Horario: 19:00 hrs\n"
+                "Caption:\nEntrena fuerza.\n"
+                "Hashtags: #NelHealthCoach #Fuerza\n"
+            )
+            mock_drive = MagicMock()
+            mock_drive.files().list().execute.side_effect = [
+                {"files": [{"id": "y2027", "name": "2027"}]},
+                {"files": [{"id": "prev_01", "name": "01"}]},
+                {"files": children},
+            ]
+            mock_drive.files().update().execute.return_value = {"id": "moved", "parents": ["pub_02"]}
+
+            with patch.object(drive_service, "_get_drive_client", return_value=mock_drive), patch.object(
+                drive_service, "get_monthly_guidelines", return_value=prev_doc
+            ):
+                plan = drive_service.plan_unpublished_media_rollover(
+                    root_folder_id="root_1",
+                    new_month_folder_id="m_02",
+                    year_str="2027",
+                    month_str="02",
+                    state_path=state_path,
+                    credentials_path=sa_path,
+                    target_publications_folder_id="pub_02",
+                )
+
+            # Nothing moved yet during planning!
+            self.assertEqual(mock_drive.files().update().execute.call_count, 0)
+            self.assertEqual(len(plan.candidates), 2)
+            self.assertEqual(plan.candidates[0]["matched_header"], "05. DOMINADAS")
+
+            # Toggle item 0 ("05. DOMINADAS.mp4") -> "published"
+            updated = drive_service.toggle_pending_rollover_item("202702", 0, state_path=state_path)
+            self.assertIsNotNone(updated)
+            assert updated is not None
+            self.assertEqual(updated["items"][0]["decision"], "published")
+            self.assertEqual(updated["items"][1]["decision"], "move")
+
+            # Apply decisions
+            with patch.object(drive_service, "_get_drive_client", return_value=mock_drive), patch.object(
+                drive_service, "mark_drive_file_published"
+            ) as mock_mark_drive, patch.object(
+                drive_service, "mark_entry_published_in_monthly_doc"
+            ) as mock_mark_doc:
+                res = drive_service.apply_pending_rollover(
+                    "202702",
+                    credentials_path=sa_path,
+                    state_path=state_path,
+                )
+
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertEqual(res["moved_names"], ["08. FUTURO.mp4"])
+            self.assertEqual(res["marked_published_names"], ["05. DOMINADAS.mp4"])
+            self.assertEqual(res["marked_published_file_ids"], ["f_pend"])
+            mock_mark_drive.assert_called_once_with("f_pend", credentials_path=sa_path)
+            mock_mark_doc.assert_called_once_with("prev_01", "05. DOMINADAS", credentials_path=sa_path)
+
+            st = drive_service.load_state(state_path)
+            self.assertEqual(st["files"]["f_pend"]["status"], "PUBLISHED")
+            self.assertEqual(st["files"]["f_sched"]["status"], "APPROVED")
+            self.assertIn("05. dominadas", st["published_guideline_headers"])
+            self.assertIn("2027/02", st["rollover_months"])
+            self.assertNotIn("2027/02", st["pending_rollover"])
+
+            # Idempotent: applying a second time returns None
+            self.assertIsNone(
+                drive_service.apply_pending_rollover("202702", credentials_path=sa_path, state_path=state_path)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

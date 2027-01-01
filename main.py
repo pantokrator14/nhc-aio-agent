@@ -26,9 +26,10 @@ from drive_service import (
     find_previous_month_guidelines_text,
     get_monthly_doc_metadata,
     get_monthly_guidelines,
+    get_pending_rollover,
     list_pending_files,
     mark_file_state,
-    move_unpublished_media_from_previous_month,
+    plan_unpublished_media_rollover,
 )
 from gemini_agent import (
     classify_files_against_guidelines,
@@ -180,8 +181,34 @@ async def run_monthly_drive_review(
         except Exception as struct_exc:
             logger.debug("No se pudo verificar estructura de subcarpetas en %s/%s: %s", year_str, month_str, struct_exc)
 
-        rollover_summary = ""
         if resolution.created or created_doc_id:
+            carryover_summary = ""
+            try:
+                copied_entries = await asyncio.to_thread(
+                    carryover_scheduled_entries_to_new_month_doc,
+                    root_folder_id=settings.drive_root_folder_id,
+                    new_month_folder_id=month_folder_id,
+                    year_str=year_str,
+                    month_str=month_str,
+                    credentials_path=settings.google_application_credentials,
+                    default_tz=settings.tzinfo,
+                )
+                if copied_entries:
+                    copied_preview = ", ".join(html.escape(h) for h in copied_entries[:10])
+                    carryover_summary = (
+                        f"\n📝 <b>Pautas programadas para {year_str}/{month_str} reflejadas también en este mes:</b> "
+                        f"<b>{len(copied_entries)}</b> ({copied_preview})."
+                    )
+            except Exception as carry_exc:
+                logger.warning(
+                    "No se pudieron copiar pautas programadas del mes anterior a %s/%s: %s",
+                    year_str,
+                    month_str,
+                    carry_exc,
+                )
+
+            plan_warning = ""
+            sent_confirmation = False
             try:
                 recent_ig_media: list[dict[str, object]] = []
                 if settings.ig_user_id and settings.meta_access_token:
@@ -199,8 +226,8 @@ async def run_monthly_drive_review(
                             ig_exc,
                         )
 
-                rollover = await asyncio.to_thread(
-                    move_unpublished_media_from_previous_month,
+                plan = await asyncio.to_thread(
+                    plan_unpublished_media_rollover,
                     root_folder_id=settings.drive_root_folder_id,
                     new_month_folder_id=month_folder_id,
                     year_str=year_str,
@@ -209,62 +236,38 @@ async def run_monthly_drive_review(
                     credentials_path=settings.google_application_credentials,
                     target_publications_folder_id=month_dirs.get("publicaciones"),
                     recent_ig_media=recent_ig_media,
+                    extra_summary=carryover_summary,
                 )
-                if rollover.moved_names:
-                    preview = ", ".join(html.escape(n) for n in rollover.moved_names[:10])
-                    extra = (
-                        f" (+{len(rollover.moved_names) - 10} más)"
-                        if len(rollover.moved_names) > 10
-                        else ""
+                plan_warning = plan.warning
+                if plan.candidates:
+                    plan_data = await asyncio.to_thread(
+                        get_pending_rollover,
+                        plan.period_key,
+                        settings.state_file_path,
                     )
-                    rollover_summary = (
-                        f"\n\n📦 <b>Contenido no publicado trasladado desde {html.escape(rollover.previous_period)}:</b> "
-                        f"<b>{len(rollover.moved_names)}</b> elemento(s) ({preview}{extra})."
-                    )
-                if rollover.warning:
-                    rollover_summary += (
-                        f"\n⚠️ <i>{html.escape(rollover.warning)}</i>"
-                    )
+                    if plan_data:
+                        await bot_controller.notify_rollover_confirmation(plan_data)
+                        sent_confirmation = True
             except Exception as rollover_exc:
                 logger.warning(
-                    "No se pudo trasladar contenido no publicado del mes anterior a %s/%s: %s",
+                    "No se pudo preparar confirmación de cierre de mes para %s/%s: %s",
                     year_str,
                     month_str,
                     rollover_exc,
                 )
 
-            try:
-                copied_entries = await asyncio.to_thread(
-                    carryover_scheduled_entries_to_new_month_doc,
-                    root_folder_id=settings.drive_root_folder_id,
-                    new_month_folder_id=month_folder_id,
-                    year_str=year_str,
-                    month_str=month_str,
-                    credentials_path=settings.google_application_credentials,
-                    default_tz=settings.tzinfo,
+            if not sent_confirmation:
+                extra_lines = carryover_summary
+                if plan_warning:
+                    extra_lines += f"\n⚠️ <i>{html.escape(plan_warning)}</i>"
+                pub_folder_id = month_dirs.get("publicaciones") or month_folder_id
+                drive_url = f"https://drive.google.com/drive/folders/{month_folder_id}"
+                pub_url = f"https://drive.google.com/drive/folders/{pub_folder_id}"
+                await bot_controller.notify_info(
+                    f"👋 <b>Nuevo mes iniciado: <code>{year_str}/{month_str}</code></b>"
+                    f"{extra_lines}\n\n"
+                    f"📁 <a href=\"{pub_url}\">Abrir Publicaciones</a> | 🔗 <a href=\"{drive_url}\">Carpeta {year_str}/{month_str}</a>"
                 )
-                if copied_entries:
-                    copied_preview = ", ".join(html.escape(h) for h in copied_entries[:10])
-                    rollover_summary += (
-                        f"\n📝 <b>Pautas programadas para {year_str}/{month_str} reflejadas también en este mes:</b> "
-                        f"<b>{len(copied_entries)}</b> ({copied_preview})."
-                    )
-            except Exception as carry_exc:
-                logger.warning(
-                    "No se pudieron copiar pautas programadas del mes anterior a %s/%s: %s",
-                    year_str,
-                    month_str,
-                    carry_exc,
-                )
-
-            pub_folder_id = month_dirs.get("publicaciones") or month_folder_id
-            drive_url = f"https://drive.google.com/drive/folders/{month_folder_id}"
-            pub_url = f"https://drive.google.com/drive/folders/{pub_folder_id}"
-            await bot_controller.notify_info(
-                f"👋 <b>Nuevo mes iniciado: <code>{year_str}/{month_str}</code></b>"
-                f"{rollover_summary}\n\n"
-                f"📁 <a href=\"{pub_url}\">Abrir Publicaciones</a> | 🔗 <a href=\"{drive_url}\">Carpeta {year_str}/{month_str}</a>"
-            )
 
         if not month_dirs:
             try:

@@ -59,6 +59,7 @@ from drive_service import (
     append_tiktok_weekly_capture,
     STATISTICS_FOLDER_NAME,
     append_tiktok_weekly_captures_batch,
+    apply_pending_rollover,
     check_google_oauth_token_health,
     clear_drive_file_published,
     clear_meta_auth_state,
@@ -87,6 +88,7 @@ from drive_service import (
     get_monthly_guidelines,
     get_next_location_label,
     get_performance_memory,
+    get_pending_rollover,
     get_raw_video_catalog,
     get_resources_catalog,
     get_scheduled_times_from_state,
@@ -129,6 +131,7 @@ from drive_service import (
     set_ui_message_id,
     summarize_publications_inventory,
     sync_resources_folder,
+    toggle_pending_rollover_item,
     unmark_entry_published_in_monthly_doc,
     unmark_guideline_header_published,
     unmark_guideline_snapshot_published,
@@ -1323,6 +1326,230 @@ class NelHealthCoachBot(BillingBotMixin):
         except Exception as notify_exc:
             logger.error("No se pudo enviar notificación por Telegram: %s", notify_exc)
 
+    def _render_rollover_prompt(
+        self,
+        plan_data: dict[str, Any],
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        """Build HTML text and inline toggle keyboard for monthly rollover confirmation."""
+        period_key = str(plan_data.get("period_key", ""))
+        from_period = str(plan_data.get("from_period", ""))
+        period_code = period_key.replace("/", "")
+        new_month_folder_id = str(plan_data.get("new_month_folder_id", ""))
+        dest_pub_id = str(plan_data.get("destination_parent_id", "")) or new_month_folder_id
+        prev_month_folder_id = str(plan_data.get("prev_month_folder_id", ""))
+        source_pub_id = str(plan_data.get("source_parent_id", "")) or prev_month_folder_id
+        warning = str(plan_data.get("warning", "")).strip()
+        extra_summary = str(plan_data.get("extra_summary", ""))
+        items = plan_data.get("items") if isinstance(plan_data.get("items"), list) else []
+
+        move_count = sum(1 for it in items if str(it.get("decision", "move")).lower() != "published")
+        pub_count = len(items) - move_count
+
+        lines = [
+            f"👋 <b>Nuevo mes iniciado: <code>{html.escape(period_key)}</code></b>",
+            "",
+            (
+                f"📦 Detecté <b>{len(items)}</b> elemento(s) en <b>{html.escape(from_period)}</b> "
+                "sin confirmar como publicados. <b>No moví ningún archivo todavía.</b>"
+            ),
+            (
+                f"Toca cada botón para alternar entre <b>Mover a {html.escape(period_key)}</b> y "
+                f"<b>Ya publicado</b> (se queda en {html.escape(from_period)} y se marca como publicado):"
+            ),
+            "",
+        ]
+        keyboard_rows: list[list[InlineKeyboardButton]] = []
+        for idx, it in enumerate(items):
+            name = str(it.get("name", f"item_{idx + 1}"))
+            is_pub = str(it.get("decision", "move")).lower() == "published"
+            local_status = str(it.get("local_status", "")).upper()
+            sched_tag = " <i>(programado)</i>" if local_status == "APPROVED" else ""
+            status_lbl = "☑️ Ya publicado" if is_pub else "📦 Mover"
+            lines.append(f"{idx + 1}. {status_lbl} — <code>{html.escape(name)}</code>{sched_tag}")
+            if idx < 20:
+                short_name = name if len(name) <= 34 else f"{name[:31]}..."
+                icon = "☑️" if is_pub else "📦"
+                keyboard_rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"{idx + 1}. {icon} {short_name}",
+                            callback_data=f"rlt:{period_code}:{idx}",
+                        )
+                    ]
+                )
+        if len(items) > 20:
+            lines.append(f"<i>(+{len(items) - 20} elemento(s) adicionales seguirán su estado actual)</i>")
+
+        if extra_summary:
+            lines.append(extra_summary)
+        if warning:
+            lines.append(f"\n⚠️ <i>{html.escape(warning)}</i>")
+
+        prev_url = f"https://drive.google.com/drive/folders/{source_pub_id}" if source_pub_id else ""
+        pub_url = f"https://drive.google.com/drive/folders/{dest_pub_id}" if dest_pub_id else ""
+        month_url = f"https://drive.google.com/drive/folders/{new_month_folder_id}" if new_month_folder_id else ""
+        links = []
+        if prev_url:
+            links.append(f'📁 <a href="{prev_url}">Publicaciones {html.escape(from_period)}</a>')
+        if pub_url:
+            links.append(f'📂 <a href="{pub_url}">Publicaciones {html.escape(period_key)}</a>')
+        if month_url:
+            links.append(f'🔗 <a href="{month_url}">Carpeta {html.escape(period_key)}</a>')
+        if links:
+            lines.append("\n" + " | ".join(links))
+
+        keyboard_rows.append(
+            [
+                InlineKeyboardButton(
+                    f"✅ Aplicar ({move_count} mover / {pub_count} pub)",
+                    callback_data=f"rla:{period_code}",
+                ),
+            ]
+        )
+        keyboard_rows.append(
+            [
+                InlineKeyboardButton(
+                    "☑️ Todos ya publicados (no mover nada)",
+                    callback_data=f"rln:{period_code}",
+                ),
+            ]
+        )
+        return "\n".join(lines), InlineKeyboardMarkup(keyboard_rows)
+
+    async def notify_rollover_confirmation(self, plan_data: dict[str, Any]) -> None:
+        """Send an interactive confirmation card before moving previous-month media."""
+        try:
+            text, markup = self._render_rollover_prompt(plan_data)
+            await self._send_admin_message(text=text, reply_markup=markup)
+        except Exception as notify_exc:
+            logger.error("No se pudo enviar confirmación de cierre de mes por Telegram: %s", notify_exc)
+
+    async def _handle_rollover_callback(
+        self,
+        update: Update,
+        query: Any,
+        action: str,
+        target_id: str,
+    ) -> None:
+        actor = self._resolve_admin_actor_name(update)
+        if action == "rlt":
+            if ":" not in target_id:
+                await self._answer_query(query, "Botón inválido.", show_alert=True)
+                return
+            period_code, idx_raw = target_id.split(":", 1)
+            try:
+                item_idx = int(idx_raw)
+            except ValueError:
+                await self._answer_query(query, "Índice inválido.", show_alert=True)
+                return
+            updated = await asyncio.to_thread(
+                toggle_pending_rollover_item,
+                period_code,
+                item_idx,
+                self.settings.state_file_path,
+            )
+            if updated is None:
+                await self._answer_query(
+                    query,
+                    "Este cierre de mes ya fue procesado.",
+                    show_alert=True,
+                )
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+                return
+            await self._answer_query(query)
+            text, markup = self._render_rollover_prompt(updated)
+            try:
+                await query.edit_message_text(
+                    text=text,
+                    reply_markup=markup,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            except Exception as edit_exc:
+                logger.debug("No se pudo actualizar mensaje de rollover (%s): %s", period_code, edit_exc)
+            return
+
+        mark_all_pub = action == "rln"
+        result = await asyncio.to_thread(
+            apply_pending_rollover,
+            target_id,
+            mark_all_published=mark_all_pub,
+            credentials_path=self.settings.google_application_credentials,
+            state_path=self.settings.state_file_path,
+        )
+        if result is None:
+            await self._answer_query(
+                query,
+                "Este cierre de mes ya fue procesado.",
+                show_alert=True,
+            )
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+            return
+
+        marked_ids = set(result.get("marked_published_file_ids") or [])
+        if marked_ids:
+            for sess in list(self.pending_proposals.values()):
+                if sess.status == "scheduled" and str(sess.file_metadata.get("id", "")) in marked_ids:
+                    await self._unschedule_session(
+                        sess.proposal_id,
+                        actor=f"Cierre de mes ({actor})",
+                    )
+
+        await self._answer_query(query, "Cierre de mes aplicado.")
+        period_key = str(result.get("period_key", ""))
+        from_period = str(result.get("from_period", ""))
+        moved_names: list[str] = list(result.get("moved_names") or [])
+        pub_names: list[str] = list(result.get("marked_published_names") or [])
+        errors: list[str] = list(result.get("errors") or [])
+        dest_pub_id = str(result.get("destination_parent_id", ""))
+        new_month_id = str(result.get("new_month_folder_id", ""))
+
+        summary_lines = [
+            f"✅ <b>Cierre de mes aplicado ({html.escape(from_period)} → {html.escape(period_key)})</b> por {html.escape(actor)}",
+        ]
+        if moved_names:
+            preview = ", ".join(html.escape(n) for n in moved_names[:10])
+            extra = f" (+{len(moved_names) - 10} más)" if len(moved_names) > 10 else ""
+            summary_lines.append(
+                f"\n📦 <b>Movidos a {html.escape(period_key)}:</b> <b>{len(moved_names)}</b> ({preview}{extra})"
+            )
+        else:
+            summary_lines.append(f"\n📦 <b>Movidos a {html.escape(period_key)}:</b> 0")
+        if pub_names:
+            preview = ", ".join(html.escape(n) for n in pub_names[:10])
+            extra = f" (+{len(pub_names) - 10} más)" if len(pub_names) > 10 else ""
+            summary_lines.append(
+                f"☑️ <b>Marcados como publicados (conservados en {html.escape(from_period)}):</b> <b>{len(pub_names)}</b> ({preview}{extra})"
+            )
+        if errors:
+            summary_lines.append(
+                "\n⚠️ <b>Avisos:</b> " + "; ".join(html.escape(e) for e in errors[:5])
+            )
+        links = []
+        if dest_pub_id:
+            links.append(f'📁 <a href="https://drive.google.com/drive/folders/{dest_pub_id}">Abrir Publicaciones</a>')
+        if new_month_id:
+            links.append(f'🔗 <a href="https://drive.google.com/drive/folders/{new_month_id}">Carpeta {html.escape(period_key)}</a>')
+        if links:
+            summary_lines.append("\n" + " | ".join(links))
+
+        try:
+            await query.edit_message_text(
+                text="\n".join(summary_lines),
+                reply_markup=None,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except Exception as edit_exc:
+            logger.debug("No se pudo editar resumen final de rollover: %s", edit_exc)
+            await self._send_admin_message(text="\n".join(summary_lines))
+
     def has_active_session_for_file(self, file_id: str) -> bool:
         """Return True if a file already has an active in-flight proposal session."""
         return any(
@@ -1965,6 +2192,10 @@ class NelHealthCoachBot(BillingBotMixin):
         if action == "raw_idea":
             await self._answer_query(query)
             await self._handle_script_from_raw_idea(query.message, target_id)
+            return
+
+        if action in {"rlt", "rla", "rln"}:
+            await self._handle_rollover_callback(update, query, action, target_id)
             return
 
         if action in {
