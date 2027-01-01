@@ -127,6 +127,7 @@ from drive_service import (
     save_performance_memory,
     save_raw_video_summary,
     save_scheduled_session,
+    set_pending_rollover_admin_messages,
     set_temp_public_link,
     set_ui_message_id,
     summarize_publications_inventory,
@@ -1420,7 +1421,15 @@ class NelHealthCoachBot(BillingBotMixin):
         """Send an interactive confirmation card before moving previous-month media."""
         try:
             text, markup = self._render_rollover_prompt(plan_data)
-            await self._send_admin_message(text=text, reply_markup=markup)
+            sent_map = await self._broadcast_admin_message(text=text, reply_markup=markup)
+            period_key = str(plan_data.get("period_key", ""))
+            if period_key and sent_map:
+                await asyncio.to_thread(
+                    set_pending_rollover_admin_messages,
+                    period_key,
+                    sent_map,
+                    self.settings.state_file_path,
+                )
         except Exception as notify_exc:
             logger.error("No se pudo enviar confirmación de cierre de mes por Telegram: %s", notify_exc)
 
@@ -1454,22 +1463,34 @@ class NelHealthCoachBot(BillingBotMixin):
                     "Este cierre de mes ya fue procesado.",
                     show_alert=True,
                 )
-                try:
-                    await query.edit_message_reply_markup(reply_markup=None)
-                except Exception:
-                    pass
+                await self._delete_query_message(query)
                 return
             await self._answer_query(query)
             text, markup = self._render_rollover_prompt(updated)
-            try:
-                await query.edit_message_text(
-                    text=text,
-                    reply_markup=markup,
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                )
-            except Exception as edit_exc:
-                logger.debug("No se pudo actualizar mensaje de rollover (%s): %s", period_code, edit_exc)
+            raw_map = updated.get("admin_messages") if isinstance(updated.get("admin_messages"), dict) else {}
+            if self.application is not None and raw_map:
+                for cid_raw, mid_raw in raw_map.items():
+                    try:
+                        await self.application.bot.edit_message_text(
+                            chat_id=int(cid_raw),
+                            message_id=int(mid_raw),
+                            text=text,
+                            reply_markup=markup,
+                            parse_mode=ParseMode.HTML,
+                            disable_web_page_preview=True,
+                        )
+                    except Exception as edit_exc:
+                        logger.debug("No se pudo sincronizar rollover en chat %s: %s", cid_raw, edit_exc)
+            else:
+                try:
+                    await query.edit_message_text(
+                        text=text,
+                        reply_markup=markup,
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    )
+                except Exception as edit_exc:
+                    logger.debug("No se pudo actualizar mensaje de rollover (%s): %s", period_code, edit_exc)
             return
 
         mark_all_pub = action == "rln"
@@ -1486,10 +1507,7 @@ class NelHealthCoachBot(BillingBotMixin):
                 "Este cierre de mes ya fue procesado.",
                 show_alert=True,
             )
-            try:
-                await query.edit_message_reply_markup(reply_markup=None)
-            except Exception:
-                pass
+            await self._delete_query_message(query)
             return
 
         marked_ids = set(result.get("marked_published_file_ids") or [])
@@ -1502,6 +1520,25 @@ class NelHealthCoachBot(BillingBotMixin):
                     )
 
         await self._answer_query(query, "Cierre de mes aplicado.")
+
+        # Clean up the confirmation prompt card across ALL admin chats so chat stays clutter-free.
+        raw_map = result.get("admin_messages") if isinstance(result.get("admin_messages"), dict) else {}
+        admin_msg_map: dict[int, int] = {}
+        for cid_raw, mid_raw in raw_map.items():
+            try:
+                admin_msg_map[int(cid_raw)] = int(mid_raw)
+            except (TypeError, ValueError):
+                continue
+        query_msg = getattr(query, "message", None)
+        query_chat_id = getattr(query_msg, "chat_id", None)
+        query_msg_id = getattr(query_msg, "message_id", None)
+        if isinstance(query_chat_id, int) and isinstance(query_msg_id, int):
+            admin_msg_map.setdefault(query_chat_id, query_msg_id)
+        if admin_msg_map:
+            await self._delete_or_collapse_message_map(admin_msg_map)
+        else:
+            await self._delete_query_message(query)
+
         period_key = str(result.get("period_key", ""))
         from_period = str(result.get("from_period", ""))
         moved_names: list[str] = list(result.get("moved_names") or [])
@@ -1511,44 +1548,33 @@ class NelHealthCoachBot(BillingBotMixin):
         new_month_id = str(result.get("new_month_folder_id", ""))
 
         summary_lines = [
-            f"✅ <b>Cierre de mes aplicado ({html.escape(from_period)} → {html.escape(period_key)})</b> por {html.escape(actor)}",
+            f"✅ <b>Cierre {html.escape(from_period)} → {html.escape(period_key)}</b> ({html.escape(actor)})",
         ]
         if moved_names:
             preview = ", ".join(html.escape(n) for n in moved_names[:10])
             extra = f" (+{len(moved_names) - 10} más)" if len(moved_names) > 10 else ""
-            summary_lines.append(
-                f"\n📦 <b>Movidos a {html.escape(period_key)}:</b> <b>{len(moved_names)}</b> ({preview}{extra})"
-            )
+            summary_lines.append(f"📦 Movidos: <b>{len(moved_names)}</b> ({preview}{extra})")
         else:
-            summary_lines.append(f"\n📦 <b>Movidos a {html.escape(period_key)}:</b> 0")
+            summary_lines.append("📦 Movidos: <b>0</b>")
         if pub_names:
             preview = ", ".join(html.escape(n) for n in pub_names[:10])
             extra = f" (+{len(pub_names) - 10} más)" if len(pub_names) > 10 else ""
             summary_lines.append(
-                f"☑️ <b>Marcados como publicados (conservados en {html.escape(from_period)}):</b> <b>{len(pub_names)}</b> ({preview}{extra})"
+                f"☑️ Publicados (conservados en {html.escape(from_period)}): <b>{len(pub_names)}</b> ({preview}{extra})"
             )
         if errors:
             summary_lines.append(
-                "\n⚠️ <b>Avisos:</b> " + "; ".join(html.escape(e) for e in errors[:5])
+                "⚠️ " + "; ".join(html.escape(e) for e in errors[:5])
             )
         links = []
         if dest_pub_id:
-            links.append(f'📁 <a href="https://drive.google.com/drive/folders/{dest_pub_id}">Abrir Publicaciones</a>')
+            links.append(f'📁 <a href="https://drive.google.com/drive/folders/{dest_pub_id}">Publicaciones</a>')
         if new_month_id:
-            links.append(f'🔗 <a href="https://drive.google.com/drive/folders/{new_month_id}">Carpeta {html.escape(period_key)}</a>')
+            links.append(f'🔗 <a href="https://drive.google.com/drive/folders/{new_month_id}">{html.escape(period_key)}</a>')
         if links:
-            summary_lines.append("\n" + " | ".join(links))
+            summary_lines.append(" | ".join(links))
 
-        try:
-            await query.edit_message_text(
-                text="\n".join(summary_lines),
-                reply_markup=None,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
-        except Exception as edit_exc:
-            logger.debug("No se pudo editar resumen final de rollover: %s", edit_exc)
-            await self._send_admin_message(text="\n".join(summary_lines))
+        await self._send_admin_message(text="\n".join(summary_lines))
 
     def has_active_session_for_file(self, file_id: str) -> bool:
         """Return True if a file already has an active in-flight proposal session."""

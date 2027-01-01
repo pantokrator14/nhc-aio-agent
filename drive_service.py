@@ -2559,6 +2559,26 @@ def get_pending_rollover(
     return dict(payload) if isinstance(payload, dict) else None
 
 
+def set_pending_rollover_admin_messages(
+    period_key: str,
+    admin_messages: dict[int, int],
+    state_path: Path | str | None = None,
+) -> None:
+    """Persist Telegram `{chat_id: message_id}` map for a pending rollover prompt."""
+    norm_key = _normalize_rollover_period_key(period_key)
+    path = _get_state_path(state_path)
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            return
+        payload = state.get("pending_rollover", {}).get(norm_key)
+        if not isinstance(payload, dict):
+            return
+        payload["admin_messages"] = {str(cid): int(mid) for cid, mid in admin_messages.items()}
+        _save_state_unlocked(state, path)
+
+
 def toggle_pending_rollover_item(
     period_key: str,
     item_index: int,
@@ -2739,6 +2759,7 @@ def apply_pending_rollover(
         "scheduled_names": scheduled_names,
         "marked_published_names": marked_published_names,
         "marked_published_file_ids": marked_published_file_ids,
+        "admin_messages": payload.get("admin_messages") if isinstance(payload.get("admin_messages"), dict) else {},
         "errors": errors,
     }
 

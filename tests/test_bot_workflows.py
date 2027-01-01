@@ -3091,7 +3091,7 @@ class TestRolloverConfirmationFlow(unittest.IsolatedAsyncioTestCase):
         from telegram_bot import ProposalSession
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
             state_path = bot_ctrl.settings.state_file_path
             st = load_state(state_path)
             st["pending_rollover"]["2027/02"] = {
@@ -3104,6 +3104,7 @@ class TestRolloverConfirmationFlow(unittest.IsolatedAsyncioTestCase):
                 "skipped_published_count": 3,
                 "warning": "",
                 "extra_summary": "",
+                "admin_messages": {"1001": 55, "1002": 56},
                 "items": [
                     {
                         "index": 0,
@@ -3159,7 +3160,7 @@ class TestRolloverConfirmationFlow(unittest.IsolatedAsyncioTestCase):
             bot_ctrl.pending_proposals["sched_old"] = sess
             bot_ctrl._unschedule_session = AsyncMock()
 
-            # 1) Toggle item 0 -> published
+            # 1) Toggle item 0 -> published (synced across both admin chats)
             q_toggle = MagicMock()
             q_toggle.data = "rlt:202702:0"
             q_toggle.answer = AsyncMock()
@@ -3170,13 +3171,15 @@ class TestRolloverConfirmationFlow(unittest.IsolatedAsyncioTestCase):
                 callback_query=q_toggle,
             )
             await bot_ctrl.handle_callback(upd_toggle, SimpleNamespace())
-            toggled_text = q_toggle.edit_message_text.call_args.kwargs["text"]
+            self.assertEqual(mock_tg_bot.edit_message_text.call_count, 2)
+            toggled_text = mock_tg_bot.edit_message_text.call_args_list[0].kwargs["text"]
             self.assertIn("☑️ Ya publicado — <code>11. YA PUBLICADO.mp4</code>", toggled_text)
             self.assertIn("📦 Mover — <code>12. PENDIENTE.mp4</code>", toggled_text)
 
-            # 2) Apply decisions -> marks f_already published, moves f_next, unschedules sched_old
+            # 2) Apply decisions -> deletes prompt cards from ALL admin chats, unschedules sched_old, sends compact summary
             q_apply = MagicMock()
             q_apply.data = "rla:202702"
+            q_apply.message = SimpleNamespace(chat_id=1001, message_id=55)
             q_apply.answer = AsyncMock()
             q_apply.edit_message_text = AsyncMock()
             q_apply.edit_message_reply_markup = AsyncMock()
@@ -3194,6 +3197,7 @@ class TestRolloverConfirmationFlow(unittest.IsolatedAsyncioTestCase):
                 "scheduled_names": [],
                 "marked_published_names": ["11. YA PUBLICADO.mp4"],
                 "marked_published_file_ids": ["f_already"],
+                "admin_messages": {"1001": 55, "1002": 56},
                 "errors": [],
             }
             with patch("telegram_bot.apply_pending_rollover", return_value=mock_apply_res) as mock_apply:
@@ -3201,12 +3205,18 @@ class TestRolloverConfirmationFlow(unittest.IsolatedAsyncioTestCase):
 
             mock_apply.assert_called_once()
             bot_ctrl._unschedule_session.assert_awaited_once()
-            final_text = q_apply.edit_message_text.call_args.kwargs["text"]
-            self.assertIn("Cierre de mes aplicado", final_text)
+            deleted_pairs = {
+                (c.kwargs["chat_id"], c.kwargs["message_id"])
+                for c in mock_tg_bot.delete_message.call_args_list
+            }
+            self.assertEqual(deleted_pairs, {(1001, 55), (1002, 56)})
+            final_text = mock_tg_bot.send_message.call_args.kwargs["text"]
+            self.assertIn("Cierre 2027/01 → 2027/02", final_text)
             self.assertIn("12. PENDIENTE.mp4", final_text)
             self.assertIn("11. YA PUBLICADO.mp4", final_text)
 
-            # 3) Second tap -> popup alert "ya fue procesado"
+            # 3) Second tap -> popup alert "ya fue procesado" + deletes stale message
+            mock_tg_bot.delete_message.reset_mock()
             with patch("telegram_bot.apply_pending_rollover", return_value=None):
                 await bot_ctrl.handle_callback(upd_apply, SimpleNamespace())
             self.assertIn("ya fue procesado", q_apply.answer.call_args.kwargs["text"])
